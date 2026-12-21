@@ -93,10 +93,34 @@ eurokitty connect openwebui --owui-url http://127.0.0.1:3000 --owui-token "$OWUI
 
 ### Benchmarks &amp; Visuals
 
+<table>
+<tr>
+<td align="center" width="50%"><a href="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-strix-halo.png"><img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-strix-halo.png" alt="AMD Strix Halo prefill, solo decode and concurrency card" width="430" /></a></td>
+<td align="center" width="50%"><a href="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-dgx-spark.png"><img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-dgx-spark.png" alt="NVIDIA DGX Spark 1x and 2x prefill, solo decode and concurrency card" width="430" /></a></td>
+</tr>
+<tr>
+<td align="center" width="50%"><a href="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-gaming-pc-3090-5070ti.png"><img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-gaming-pc-3090-5070ti.png" alt="Gaming PC RTX 5070 Ti and RTX 3090 prefill, solo decode and concurrency card" width="430" /></a></td>
+<td align="center" width="50%"><a href="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-workstation-tensorfold.png"><img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-card-workstation-tensorfold.png" alt="NVIDIA Workstation 96 GB TensorFold CUDA prefill, decode and scaling card" width="430" /></a></td>
+</tr>
+</table>
+
 <p align="center">
 <img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-hardware-ladder.png" alt="Hardware ladder — solo decode across 16 GB GPUs to dual Sparks" width="860" /><br/>
 <img src="https://abliter8-ai.b-cdn.net/a8-github/eurokitty-quality-pareto.png" alt="Quality vs size Pareto across 8 Hugging Face quantizers" width="860" />
 </p>
+
+#### Quick Performance &amp; Quality Summary
+
+| Hardware Class | Recommended Engine &amp; Build | Prefill (`tok/s`) | Solo Decode `C=1` (`tok/s`) | Concurrency Scaling | Resident Footprint &amp; Quality |
+|---|---|---:|---:|---|---|
+| **NVIDIA Workstation (`96 GB` RTX PRO 6000)** | `TensorFold CUDA` (`3.16` / `3.02` / `2.18`) | `8,070–8,438` (`4K`) | `277.1` (`3.02` `d=4`) · `224.2` (`3.16`) · `203.5` (8b `DFlash2`) | `5.5x` vs stock fallback (`139.0` vs `25.2` plain) | `31.0–41.5 GiB` VRAM · `3.16`: `0.0275` Mean / `0.0104` Med KLD · `8/10` code · `32/32` tools |
+| **2× DGX Sparks (`128 GB`, RoCEv2 `TP=2`)** | `Hyperflare b12x` (`2.18` / `3.16`) | `5,622` / `5,565` (`32K`) | `104.1` / `97.7` | `251.6` / `210.3` (`C=4`) · **`457.5` (`582.5` pk)** / `406.1` (`C=16`) | `28–31.9M` MXFP8 KV tokens · `5.7–8.5%` RoCE overhead · `32/32` tools |
+| **1× DGX / RTX Spark (`32–128 GB` GB10)** | `Basalt v8` (`C=1`) · `Hyperflare` (`C=16` / `32–64G`) | `4,340` / `4,190` (`HF 32K`) · `1,950` (`Basalt`) · `1,202` (`TF`) | `110.5` (`2.18`) / `84.8` (`3.16` `Basalt`) · `60.8`/`55.2` (`HF`) · `45.7` (`TF`) | `Basalt`: `221.0` pk (`C=16`) · `Hyperflare`: `272.2` sust (`340.5` pk `C=16`) | `23.8–38.2 GiB` (`HF` fits `$4,999` `64G` &amp; `32G` text-only) · `9/10` LCB (`2.18`) |
+| **Gaming PC (`16 GB` RTX 5070 Ti + DDR4)** | `Basalt v8` (`2.18` / `3.16`) · `TensorFold 16G cap` | **`5,095` / `5,090`** (`32K`, `6.18 s` TTFT) · `638` (`TF cap`) | **`107.0` / `116.2`** (`2.18`) · `78.1` / `98.9` (`3.16`) · `39.2` (`TF`) | `92.2` agg (`193` pk) @ `C=4` (`2.18`) · `66.8` agg @ `C=4` (`3.16`) | `14.3 GiB` VRAM + RAM spill · `131K` ctx + `--vision dynamic` · `32/32` tools (`3.16`) |
+| **Gaming PC (`24 GB` RTX 3090 + DDR4)** | `Strata EXL3 v2` (`2.18`) · `TensorFold 24G cap` | `1,063` (`2K`, `1.88 s` TTFT) · `1,150` (`TF cap`) | **`89.3`** (`Strata v2`) · `63.4` (`TF 24G cap`) | Single-user tuned (`78.3%` hot VRAM cache, `97.7–99.6%` live hit) | `23.6 GiB` VRAM · `256K` ctx · `0.62 s` GPU vision · `43/43` LCB Hard (`66.3 s`) |
+| **AMD Strix Halo (`64–128 GB` UMA, Solo Speed)** | `Crucible C4` · `faf 2.1` | `2,360` (`8K`) / `2,316` (`32K`) (`C4`) · `2,114`/`2,089` (`faf`) | **`83.0–103.5`** (`Crucible`) · **`80.9–90.4`** (`faf`) | `251.4` @ `C=8` (`C4`) · `125.8` @ `C=4` (`faf`) | `50.3–53.5 GiB` (`faf`, NVMe cache `64G`) · `56.6 GiB` `--no-vision` / `60.2 GiB` (+vis `C4`) |
+| **AMD Strix Halo &amp; Ryzen AI (`32–128 GB`, Batching / Fit)** | `Gufo nemochonk_exl3` (`v0.1.1`/`v0.1.2`) | `1,421` (`2K` `2.18`) · `205–214` (`890M` PoC) | `57.5` (`2.18`) · `47.9` (`3.16`) · `6.3–11.8` (`890M` PoC) | **`458.4`** @ `C=8` (`2.18`) · **`385.3`** @ `C=8` (`3.16`) | `26.5 GiB` (`32G` full 95B) · `39.7–49.2 GiB` (`3.16`, frees `11–34 GiB` on `128G`) · `28.3 GiB` GTT PoC |
+| **Edge ARM64 / CPU Laptop (`30–32 GiB`)** | `llama.cpp` (`mix-d200` GGUF + `O_DIRECT`) | CPU / Vulkan hybrid | `14.5` plain (from `7.4` via `O_DIRECT` cache) | Single-stream edge (`leave MTP off`) | `48.1 GiB` GGUF (`26.1 GiB` active cache) · `0.0188` KLD (`94.8%` top-1) · `0.000000` cache delta |
 
 ### Why Hyperflare + GSQ-RCO-EXL3 matters for 32/64/128 GB GB10 &amp; Dual-GPU Blackwell
 
