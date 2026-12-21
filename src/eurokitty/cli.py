@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 from eurokitty import __version__
+from eurokitty.banner import maybe_print_banner, select_banner
 from eurokitty.catalog import load_catalog, verify_bundled_patches
 from eurokitty.detect import detect_hardware, recommend
 from eurokitty.doctor import run_doctor
@@ -43,6 +44,7 @@ def _prompt_choice(prompt: str, options: list[str], default: str) -> str:
 
 
 def cmd_detect(args: argparse.Namespace) -> int:
+    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     hw = detect_hardware(args.prefix)
     recs, p2 = recommend(hw, catalog)
@@ -84,6 +86,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
 
 
 def cmd_catalog(args: argparse.Namespace) -> int:
+    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     verify_bundled_patches(catalog)
     if args.engine:
@@ -117,6 +120,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     verify_bundled_patches(catalog)
     hw = detect_hardware(args.prefix)
@@ -227,6 +231,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    maybe_print_banner(enabled=not args.no_banner and not args.json)
     report = run_doctor(
         str(_default_prefix(args.prefix)),
         verify_checksums=args.verify_checksums,
@@ -243,13 +248,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 1
 
 
+def cmd_banner(args: argparse.Namespace) -> int:
+    banner = select_banner(style=args.style)
+    sys.stdout.write(banner)
+    if not banner.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="eurokitty",
         description="Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--no-banner", action="store_true", help="Suppress terminal banner output")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ban = sub.add_parser("banner", help="Print the euroKitty terminal banner")
+    p_ban.add_argument("--style", choices=("auto", "ascii", "ansi"), default="auto")
+    p_ban.set_defaults(func=cmd_banner)
 
     p_det = sub.add_parser("detect", help="Detect hardware and recommend Phase 1 engines")
     p_det.add_argument("--prefix", default=DEFAULT_PREFIX)

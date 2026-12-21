@@ -47,6 +47,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 eurokitty = [
+    "assets/*",
     "catalog/*.json",
     "patches/**/*",
 ]
