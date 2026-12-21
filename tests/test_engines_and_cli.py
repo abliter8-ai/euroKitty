@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import struct
 
+import huggingface_hub
 import pytest
 
 from eurokitty.catalog import load_catalog
@@ -13,7 +14,7 @@ from eurokitty.detect import AmdGpu, HardwareProfile, NvidiaGpu
 from eurokitty.doctor import build_split_color_png, run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
 from eurokitty.engines.base import materialise_install
-from eurokitty.weights import build_tensorfold_ablit_view, verify_sha256sums
+from eurokitty.weights import build_tensorfold_ablit_view, execute_downloads, verify_sha256sums
 
 
 def _hw_for_engine(engine: str) -> HardwareProfile:
@@ -97,6 +98,47 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "GGML_CUDA_MMQ_PREC=q8" in flat
         assert "--mmproj" in flat
         assert "--n-cpu-moe 30" in flat
+        assert "--lora-init-without-apply" in flat
+        assert "--lora-scaled" in flat
+        assert "ubuntu-cuda-13.5-x64.tar.gz" in res["engine_steps"][0]
+
+
+def test_llamacpp_request_lora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cat = load_catalog()
+    eng = cat["engines"]["llamacpp"]
+    assert eng["supports_ablation"] and eng["ablation_mode"] == "gguf-lora-request"
+    hw = HardwareProfile(os_name="Darwin", arch="arm64", ram_gib=64, free_disk_gib=180)
+    plan = ENGINE_BUILDERS["llamacpp"](hw=hw, catalog=cat, prefix=tmp_path, ablate=True, vision=False)
+    adapter, base = plan.downloads
+    filename = "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mix-d200-abliteration-r3.gguf"
+    assert adapter.repo_id == base.repo_id
+    assert adapter.allow_patterns == (filename,)
+    assert adapter.file_sha256 == {filename: "27a5a305b67ade26fd71cdc7c650b5c38339676c62eb81d3e7082c1634e2050a"}
+    assert base.allow_patterns == (cat["huggingface_repos"]["gguf"]["gguf_file"],)
+    assert "--mmproj" not in plan.serve.args
+    assert plan.serve.args[-3:] == (
+        "--lora-scaled", str(Path(adapter.local_dir) / filename) + ":0", "--lora-init-without-apply"
+    )
+    assert eng["lora_release"] in plan.serve.binary
+    assert eng["lora_release_sha256"]["macos-arm64.tar.gz"] in plan.engine_install_cmds[0].cmd[-1]
+
+    def fake_download(*, repo_id, revision, local_dir, allow_patterns):
+        assert (repo_id, revision, allow_patterns) == (base.repo_id, "main", [filename])
+        (Path(local_dir) / filename).write_bytes(b"corrupt")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_download)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        execute_downloads([adapter])
+
+
+def test_llamacpp_aligned_has_no_adapter(tmp_path: Path) -> None:
+    plan = ENGINE_BUILDERS["llamacpp"](
+        hw=_hw_for_engine("llamacpp"), catalog=load_catalog(), prefix=tmp_path, ablate=False
+    )
+    assert len(plan.downloads) == 1
+    assert all("abliteration" not in name for name in plan.downloads[0].allow_patterns)
+    assert all(not arg.startswith("--lora") for arg in plan.serve.args)
+    assert "--mmproj" in plan.serve.args
 
 
 def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
