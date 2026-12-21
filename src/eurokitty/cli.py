@@ -144,6 +144,13 @@ def cmd_install(args: argparse.Namespace) -> int:
         else:
             ablate = False
 
+    selected_rec = next((r for r in recs if r.engine == engine_name), None)
+    vision = (
+        args.vision
+        if args.vision is not None
+        else (selected_rec.vision_default if selected_rec is not None else bool(eng_meta.get("supports_vision", True)))
+    )
+
     prefix = _default_prefix(args.prefix)
     builder = ENGINE_BUILDERS[engine_name]
     plan = builder(
@@ -151,7 +158,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         catalog=catalog,
         prefix=prefix,
         quant=quant,
-        vision=args.vision,
+        vision=vision,
         drafter=args.drafter,
         ablate=bool(ablate),
         host=args.host,
@@ -272,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--engine", default=None, choices=sorted(ENGINE_BUILDERS))
     p_ins.add_argument("--quant", default=None)
     vis = p_ins.add_mutually_exclusive_group()
-    vis.add_argument("--vision", dest="vision", action="store_true", default=True)
+    vis.add_argument("--vision", dest="vision", action="store_true", default=None)
     vis.add_argument("--no-vision", dest="vision", action="store_false")
     p_ins.add_argument("--drafter", default=None)
     abl = p_ins.add_mutually_exclusive_group()

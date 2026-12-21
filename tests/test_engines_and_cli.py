@@ -26,6 +26,14 @@ def _hw_for_engine(engine: str) -> HardwareProfile:
             free_disk_gib=400.0,
             amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=65536, is_apu=True)],
         )
+    if engine == "gufo":
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            ram_gib=64.0,
+            free_disk_gib=400.0,
+            amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=32768, is_apu=True)],
+        )
     if engine == "basalt":
         return HardwareProfile(
             os_name="Linux",
@@ -97,6 +105,14 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "--vision" in flat
         assert "--draft-overlay" in flat
         assert "--ablate-mode request" in flat
+    elif engine == "gufo":
+        assert "gufo extension install" in res["engine_steps"][0]
+        assert "gufo model install nemochonk-exl3-3.16bpw" in res["engine_steps"][1]
+        assert "nemochonk-exl3-3.16bpw" in flat
+        assert "--speculative mtp" in flat
+        assert "--context 32768" in flat
+        assert "--lora" in flat
+        assert "adapter_model.safetensors" in res["download_steps"][0]
     elif engine == "llamacpp":
         assert "GGML_CUDA_MMQ_PREC=q8" in flat
         assert "--mmproj" in flat
@@ -142,6 +158,72 @@ def test_llamacpp_aligned_has_no_adapter(tmp_path: Path) -> None:
     assert all("abliteration" not in name for name in plan.downloads[0].allow_patterns)
     assert all(not arg.startswith("--lora") for arg in plan.serve.args)
     assert "--mmproj" in plan.serve.args
+
+
+def test_llamacpp_apple_silicon_memory_guards(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_64 = HardwareProfile(os_name="Darwin", arch="aarch64", ram_gib=64.0, free_disk_gib=180.0)
+    plan_text = ENGINE_BUILDERS["llamacpp"](hw=hw_64, catalog=cat, prefix=tmp_path, vision=False)
+    assert "-c" in plan_text.serve.args
+    assert plan_text.serve.args[plan_text.serve.args.index("-c") + 1] == "8192"
+    assert "--no-warmup" in plan_text.serve.args
+    assert not any("51.84 GiB" in w for w in plan_text.warnings)
+
+    plan_vis = ENGINE_BUILDERS["llamacpp"](hw=hw_64, catalog=cat, prefix=tmp_path, vision=True)
+    assert any("51.84 GiB" in w for w in plan_vis.warnings)
+
+    hw_96 = HardwareProfile(os_name="Darwin", arch="aarch64", ram_gib=96.0, free_disk_gib=180.0)
+    plan_96 = ENGINE_BUILDERS["llamacpp"](hw=hw_96, catalog=cat, prefix=tmp_path, vision=True)
+    assert plan_96.serve.args[plan_96.serve.args.index("-c") + 1] == "16384"
+    assert "--no-warmup" not in plan_96.serve.args
+    assert not any("51.84 GiB" in w for w in plan_96.warnings)
+
+
+def test_gufo_memory_tiers_and_ablation(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_32 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=32.0,
+        free_disk_gib=250.0,
+        amd_gpus=[AmdGpu(name="Radeon 890M", arch="gfx1150", vram_mib=16384, is_apu=True)],
+    )
+    plan_32 = ENGINE_BUILDERS["gufo"](hw=hw_32, catalog=cat, prefix=tmp_path, ablate=False, vision=True)
+    assert plan_32.quant == "2.18bpw"
+    assert plan_32.downloads == ()
+    assert plan_32.serve.health_url.endswith("/v1/models")
+    assert plan_32.serve.args[:11] == (
+        "serve",
+        "llm",
+        "nemochonk-exl3-2.18bpw",
+        "--speculative",
+        "mtp",
+        "--context",
+        "8192",
+        "--sessions",
+        "1",
+        "--dense-prefill-cache",
+        "off",
+    )
+    assert "--lora" not in plan_32.serve.args
+
+    hw_64 = _hw_for_engine("gufo")
+    plan_64 = ENGINE_BUILDERS["gufo"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=True, vision=True)
+    assert plan_64.quant == "3.16bpw"
+    assert len(plan_64.downloads) == 1
+    assert plan_64.downloads[0].repo_id == cat["huggingface_repos"]["peft_lora_3.16bpw"]["repo_id"]
+    assert plan_64.downloads[0].file_sha256 == {
+        "adapter_model.safetensors": cat["huggingface_repos"]["peft_lora_3.16bpw"]["adapter_sha256"]
+    }
+    assert "--context" in plan_64.serve.args
+    assert plan_64.serve.args[plan_64.serve.args.index("--context") + 1] == "32768"
+    assert "--lora" in plan_64.serve.args
+
+    with pytest.raises(ValueError, match="Unsupported gufo quant"):
+        ENGINE_BUILDERS["gufo"](hw=hw_64, catalog=cat, prefix=tmp_path, quant="4.0bpw")
+
+    with pytest.raises(ValueError, match="Unsupported gufo drafter"):
+        ENGINE_BUILDERS["gufo"](hw=hw_64, catalog=cat, prefix=tmp_path, drafter="dflash2")
 
 
 def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
@@ -198,8 +280,19 @@ def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:
     payload = b"test-payload-bytes"
     (weights / "model-00001.safetensors").write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
-    (weights / "SHA256SUMS").write_text(f"{digest}  model-00001.safetensors\n", encoding="utf-8")
+    readme = b"original-readme"
+    (weights / "README.md").write_bytes(readme)
+    readme_digest = hashlib.sha256(readme).hexdigest()
+    (weights / "SHA256SUMS").write_text(
+        f"{readme_digest}  README.md\n{digest}  model-00001.safetensors\n", encoding="utf-8"
+    )
     assert verify_sha256sums(weights) == ["model-00001.safetensors"]
+
+    # Doc-file drift is ignored by default, while explicit required_files still checks it
+    (weights / "README.md").write_bytes(b"updated-hf-model-card")
+    assert verify_sha256sums(weights) == ["model-00001.safetensors"]
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_sha256sums(weights, required_files=["README.md"])
 
     (weights / "SHA256SUMS").write_text(("0" * 64) + "  model-00001.safetensors\n", encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):

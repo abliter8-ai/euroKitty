@@ -11,6 +11,7 @@ from typing import Iterable
 
 
 CHUNK_BYTES = 4 * 1024 * 1024
+NON_MODEL_DOC_FILES = frozenset({"README.md", "LICENSE", "LICENSE.md", ".gitattributes"})
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,7 @@ def verify_sha256sums(directory: Path, required_files: Iterable[str] | None = No
         raise FileNotFoundError(f"Missing SHA256SUMS in {directory}")
     expected = parse_sha256sums(sums_path.read_text(encoding="utf-8"))
     targets = list(required_files) if required_files is not None else [
-        k for k in expected if (directory / k).exists()
+        k for k in expected if k not in NON_MODEL_DOC_FILES and (directory / k).exists()
     ]
     if not targets:
         raise ValueError(f"No matching files found to verify against {sums_path}")

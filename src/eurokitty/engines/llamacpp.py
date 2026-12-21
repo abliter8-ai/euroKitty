@@ -120,7 +120,8 @@ def build_llamacpp_plan(
     )
 
     n_cpu_moe = estimate_n_cpu_moe(hw)
-    ctx = "8192" if n_cpu_moe is not None else "16384"
+    low_mem_mac = hw.os_name == "Darwin" and hw.ram_gib < 80.0
+    ctx = "8192" if (n_cpu_moe is not None or low_mem_mac) else "16384"
     args: list[str] = [
         "-m",
         str(models_dir / gguf_repo["gguf_file"]),
@@ -130,11 +131,15 @@ def build_llamacpp_plan(
         "99",
         "-fa",
         "on",
+    ]
+    if low_mem_mac:
+        args.append("--no-warmup")
+    args.extend([
         "--host",
         host,
         "--port",
         str(port),
-    ]
+    ])
     if vision:
         args.extend(["--mmproj", str(models_dir / gguf_repo["mmproj_file"])])
     if n_cpu_moe is not None:
@@ -147,6 +152,12 @@ def build_llamacpp_plan(
             env["GGML_CUDA_MMQ_PREC"] = "q8"
 
     warnings: list[str] = []
+    if low_mem_mac and vision:
+        warnings.append(
+            "64 GB Apple Silicon Metal caps wired GPU memory near 51.84 GiB; 48.10 GiB GGUF + "
+            "3.14 GiB BF16 projector + KV can exceed that limit unless --no-vision or higher "
+            "iogpu.wired_limit_mb is used."
+        )
     if ablate:
         # --lora-init-without-apply alone leaves the server request default at 1.
         args.extend(["--lora-scaled", f"{models_dir / adapter}:0", "--lora-init-without-apply"])

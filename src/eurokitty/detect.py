@@ -81,6 +81,10 @@ class HardwareProfile:
         return any(g.arch.lower() == "gfx1151" for g in self.amd_gpus)
 
     @property
+    def is_ryzen_ai_apu(self) -> bool:
+        return any(g.arch.lower() == "gfx1150" for g in self.amd_gpus)
+
+    @property
     def is_dgx_spark(self) -> bool:
         if any(g.sm_num == 121 or "GB10" in g.name.upper() for g in self.nvidia_gpus):
             return True
@@ -99,6 +103,8 @@ class HardwareProfile:
             if max_sm >= 120:
                 return "blackwell_dgpu"
             return "nvidia_dgpu"
+        if self.is_ryzen_ai_apu:
+            return "ryzen_ai_apu"
         if self.amd_gpus:
             return "amd_radeon_dgpu"
         if self.apple_silicon is not None:
@@ -197,7 +203,7 @@ def parse_rocminfo(output: str) -> list[AmdGpu]:
         if mem_m:
             kb = int(mem_m.group(1))
             vram_mib = kb // 1024 if kb > 65536 else kb
-        gpus.append(AmdGpu(name=name, arch=arch, vram_mib=vram_mib, is_apu=(arch == "gfx1151")))
+        gpus.append(AmdGpu(name=name, arch=arch, vram_mib=vram_mib, is_apu=(arch in {"gfx1151", "gfx1150"})))
     return gpus
 
 
@@ -265,6 +271,19 @@ def detect_hardware(prefix_path: str | None = None) -> HardwareProfile:
     )
 
 
+def _hyperflare_notice(title: str, scope: str) -> Phase2Notice:
+    return Phase2Notice(
+        engine="hyperflare",
+        title=title,
+        reason=(
+            f"Phase 2 ({scope}): single-Spark SM121 TP=1 verified (2.18bpw: 60.8 tok/s P1-P6, 208.5 C=8, "
+            "3,790 tok/s prefill; 3.16bpw: 55.3 tok/s P1-P6, 180.2 C=8, 3,506 tok/s prefill; 91/100 tool qual; "
+            "zero-bleed steering-v2; 3.02bpw shares the EXL3 loader); dual-Spark TP=2 (RoCE) remains to be "
+            "qualified and upstream flashinfer/hyperflare-recipes PRs are pending."
+        ),
+    )
+
+
 def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tuple[list[Recommendation], list[Phase2Notice]]:
     """Return ranked Phase 1 engine recommendations plus applicable Phase 2 notices."""
     del catalog  # Reserved for dynamic catalog weighting extensions.
@@ -272,7 +291,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
     recs: list[Recommendation] = []
     p2: list[Phase2Notice] = []
 
-    if cls == "strix_halo":
+    if cls == "strix_halo" and hw.ram_gib >= 96.0:
         recs.append(
             Recommendation(
                 rank=1,
@@ -294,11 +313,72 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
         recs.append(
             Recommendation(
                 rank=3,
+                engine="gufo",
+                quant="3.16bpw",
+                drafter_default="s125",
+                reason=(
+                    "Co-residency on 128 GB Strix Halo: Gufo nemochonk_exl3 saves 11-34 GiB of unified memory "
+                    "(39.7-49.2 GiB vs 60.6-70.5 GiB) so NemoChonk 95B stays resident alongside a coder, "
+                    "embedding/reranker, TTS, or image model at 46-58 tok/s solo (385-458 tok/s C=8) with "
+                    "built-in Pixtral vision and 2.3 MB --lora abliteration."
+                ),
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=4,
                 engine="llamacpp",
                 quant="mix-d200",
                 reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
             )
         )
+    elif cls in ("strix_halo", "ryzen_ai_apu"):
+        gufo_quant = "2.18bpw" if hw.ram_gib < 56.0 else "3.16bpw"
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="gufo",
+                quant=gufo_quant,
+                drafter_default="s125",
+                reason=(
+                    "32 GB Ryzen AI laptops and 64 GB Strix Halo mini-PCs cannot hold 60.6-70.5 GiB "
+                    "deployments without falling off a cliff onto SSD expert streaming; Gufo nemochonk_exl3 "
+                    f"at {gufo_quant} (26.5 GiB at 2.18bpw / 39.7-49.2 GiB at 3.16bpw) keeps the full 95B "
+                    "model, built-in 6 bpw Pixtral vision, and s125 MTP 100% RAM-resident at 46-58 tok/s "
+                    "with optional 2.3 MB --lora abliteration."
+                ),
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
+            )
+        )
+        if cls == "strix_halo" and hw.ram_gib >= 56.0:
+            note_96 = "96-128 GB UMA recommended to avoid SSD swap/expert streaming."
+            recs.append(
+                Recommendation(
+                    rank=3,
+                    engine="faf",
+                    quant="speedy_ht4",
+                    drafter_default="mtp-d2",
+                    notes=note_96,
+                    reason="Alternative native Strix Halo engine; 96-128 GB UMA is recommended to avoid swap/expert streaming.",
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=4,
+                    engine="crucible",
+                    quant="c4",
+                    drafter_default="c4-mtp-d5-s125",
+                    notes=note_96,
+                    reason="Alternative C4 overlay engine with BF16 vision and s125 MTP; 96-128 GB UMA is recommended to avoid swap/expert streaming.",
+                )
+            )
     elif cls == "dgx_spark":
         recs.append(
             Recommendation(
@@ -326,13 +406,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 reason="Portable CUDA GGUF fallback with automatic GGML_CUDA_MMQ_PREC=q8 precision fix.",
             )
         )
-        p2.append(
-            Phase2Notice(
-                engine="hyperflare",
-                title="Hyperflare (flare / b12x + Helios)",
-                reason="Phase 2: unlocks CuTe-DSL W4A16 MoE kernels and dual-Spark RoCE TP=2 once IP-585 upstream PRs merge.",
-            )
-        )
+        p2.append(_hyperflare_notice("Hyperflare (flare / b12x + Helios)", "CuTe-DSL W4A16 MoE & RoCE TP=2"))
     elif cls == "blackwell_dgpu":
         quant = "2.18bpw" if hw.max_nvidia_vram_gib < 20.0 else "3.16bpw"
         recs.append(
@@ -366,13 +440,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
             )
         )
         if len(hw.nvidia_gpus) > 1:
-            p2.append(
-                Phase2Notice(
-                    engine="hyperflare",
-                    title="Hyperflare (flare / b12x TP=2)",
-                    reason="Phase 2: multi-GPU consumer Blackwell TP=2 lands after IP-585 upstream merge.",
-                )
-            )
+            p2.append(_hyperflare_notice("Hyperflare (flare / b12x TP=2)", "multi-GPU Blackwell TP=2"))
     elif cls == "nvidia_workstation":
         recs.append(
             Recommendation(
@@ -393,13 +461,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     reason="Single-file Basalt v8 pack with native Pixtral vision and zero-duplication per-request --ablate.",
                 )
             )
-            p2.append(
-                Phase2Notice(
-                    engine="hyperflare",
-                    title="Hyperflare (flare / b12x + Helios)",
-                    reason="Phase 2: CuTe-DSL native Blackwell path lands after IP-585 upstream PRs merge.",
-                )
-            )
+            p2.append(_hyperflare_notice("Hyperflare (flare / b12x + Helios)", "CuTe-DSL native Blackwell path"))
         recs.append(
             Recommendation(
                 rank=len(recs) + 1,
@@ -467,11 +529,19 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
             )
         )
     elif cls == "apple_silicon":
+        vision_ok = hw.ram_gib >= 80.0
+        notes = (
+            ""
+            if vision_ok
+            else "64 GB Apple Silicon Metal caps wired GPU memory near ~51.8 GiB; mix-d200 (48.1 GiB) runs best text-only here (pass --vision on 96 GB+ Macs)."
+        )
         recs.append(
             Recommendation(
                 rank=1,
                 engine="llamacpp",
                 quant="mix-d200",
+                vision_default=vision_ok,
+                notes=notes,
                 reason="Apple Silicon Metal fallback via llama.cpp (64 GB+ unified memory recommended for full GPU offload).",
             )
         )

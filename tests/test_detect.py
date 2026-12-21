@@ -42,6 +42,19 @@ Agent 2
     assert amd[0].arch == "gfx1151"
     assert amd[0].is_apu is True
 
+    rocm_strix_point = """
+Agent 1
+  Name:                    gfx1150
+  Marketing Name:          AMD Radeon 890M Graphics
+  Device Type:             GPU
+  Pool 1
+    Size:                    33554432 KB
+"""
+    amd_300 = parse_rocminfo(rocm_strix_point)
+    assert len(amd_300) == 1
+    assert amd_300[0].arch == "gfx1150"
+    assert amd_300[0].is_apu is True
+
     assert abs(parse_meminfo("MemTotal:       131800000 kB\n") - 125.69) < 0.05
 
 
@@ -55,8 +68,44 @@ def test_strix_halo_recommendations() -> None:
     )
     assert hw.hardware_class == "strix_halo"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["faf", "crucible", "llamacpp"]
+    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "llamacpp"]
     assert recs[0].quant == "speedy_ht4"
+    assert recs[2].quant == "3.16bpw"
+    assert "11-34 GiB" in recs[2].reason
+    assert p2 == []
+
+
+def test_strix_halo_64gb_prefers_gufo() -> None:
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=500.0,
+        amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=32768, is_apu=True)],
+    )
+    assert hw.hardware_class == "strix_halo"
+    recs, p2 = recommend(hw)
+    assert [r.engine for r in recs] == ["gufo", "llamacpp", "faf", "crucible"]
+    assert recs[0].quant == "3.16bpw"
+    assert recs[0].drafter_default == "s125"
+    assert "96-128 GB UMA" in recs[2].notes
+    assert p2 == []
+
+
+def test_ryzen_ai_32gb_prefers_gufo_218bpw() -> None:
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=32.0,
+        free_disk_gib=250.0,
+        amd_gpus=[AmdGpu(name="Radeon 890M", arch="gfx1150", vram_mib=16384, is_apu=True)],
+    )
+    assert hw.hardware_class == "ryzen_ai_apu"
+    recs, p2 = recommend(hw)
+    assert [r.engine for r in recs] == ["gufo", "llamacpp"]
+    assert recs[0].quant == "2.18bpw"
+    assert recs[0].drafter_default == "s125"
+    assert "26.5 GiB" in recs[0].reason
     assert p2 == []
 
 
@@ -73,6 +122,7 @@ def test_dgx_spark_recommendations() -> None:
     assert [r.engine for r in recs] == ["basalt", "tensorfold", "llamacpp"]
     assert recs[0].quant == "3.16bpw"
     assert [n.engine for n in p2] == ["hyperflare"]
+    assert "TP=1" in p2[0].reason and "TP=2" in p2[0].reason
 
 
 def test_blackwell_5070ti_16gb_recommendations() -> None:
@@ -143,7 +193,20 @@ def test_apple_silicon_and_cpu_fallback() -> None:
     assert mac.hardware_class == "apple_silicon"
     recs_mac, p2_mac = recommend(mac)
     assert [r.engine for r in recs_mac] == ["llamacpp"]
+    assert recs_mac[0].vision_default is False
+    assert "51.8 GiB" in recs_mac[0].notes
     assert [n.engine for n in p2_mac] == ["apple_silicon_metal"]
+
+    mac_96 = HardwareProfile(
+        os_name="Darwin",
+        arch="aarch64",
+        ram_gib=96.0,
+        free_disk_gib=400.0,
+        apple_silicon=AppleSiliconInfo(chip="Apple M2 Max", unified_ram_gib=96.0),
+    )
+    recs_mac_96, _ = recommend(mac_96)
+    assert recs_mac_96[0].vision_default is True
+    assert recs_mac_96[0].notes == ""
 
     cpu = HardwareProfile(os_name="Linux", arch="x86_64", ram_gib=128.0, free_disk_gib=400.0)
     assert cpu.hardware_class == "cpu_or_vulkan"

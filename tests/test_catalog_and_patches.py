@@ -10,8 +10,10 @@ def test_catalog_phases_match_plan() -> None:
     cat = load_catalog()
     p1 = set(phase1_engines(cat))
     p2 = set(phase2_engines(cat))
-    assert p1 == {"faf", "crucible", "basalt", "strata", "tensorfold", "llamacpp"}
+    assert p1 == {"faf", "crucible", "gufo", "basalt", "strata", "tensorfold", "llamacpp"}
     assert p2 == {"hyperflare", "apple_silicon_metal"}
+    assert cat["engines"]["gufo"]["pinned_commit"] == "aa627d6c5fd4f6b8a6846c7be06c4164593999cb"
+    assert cat["engines"]["hyperflare"]["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
 
 
 def test_all_exl3_tiers_have_paired_peft_loras() -> None:
