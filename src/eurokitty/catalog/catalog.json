@@ -11,8 +11,8 @@
       "bytes": 9368
     },
     "patches/tensorfold/tensorfold-nemochonk-cuda-vision.patch": {
-      "sha256": "eab2824f1cc4ec06a140aa7ae08e5ee4fd217ea2c82d660b8eeca1d2458e123a",
-      "bytes": 47554
+      "sha256": "bd60d235834b9ec7fcc8d374d917f6574fc52f693b04224c1401157f58b3c2ff",
+      "bytes": 47790
     },
     "patches/strata/strata-nemochonk-exl3.patch": {
       "sha256": "b2007b9b68f203dafba1f1d7fe7dbc177bf271fac23e8521d9408331ddd61069",

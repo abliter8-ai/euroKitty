@@ -151,8 +151,10 @@ def build_tensorfold_plan(
     if chosen_drafter == "s125":
         env["TF_NEMOCHONK_MTP"] = "1"
     if hw.nvidia_gpus and not hw.is_dgx_spark and hw.max_nvidia_vram_gib < 40.0:
-        cap = max(8, int(hw.max_nvidia_vram_gib) - 2)
+        cap = max(8, int(hw.max_nvidia_vram_gib) - (5 if vision else 2))
         env["TF_NEMOCHONK_VRAM_CAP_GIB"] = str(cap)
+        if vision:
+            env["TF_NEMOCHONK_VRAM_RESERVE_MIB"] = "3584"
 
     warnings: list[str] = []
     if ablate and chosen_drafter != "s125":

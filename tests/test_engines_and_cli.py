@@ -133,6 +133,23 @@ def test_tensorfold_vision_and_lora_patch_matrix(tmp_path: Path, vision: bool, a
     assert plan.serve.env["TF_NEMOCHONK_MTP"] == "1"
 
 
+def test_tensorfold_low_vram_vision_headroom(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_16g = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+    )
+    vis_plan = ENGINE_BUILDERS["tensorfold"](hw=hw_16g, catalog=cat, prefix=tmp_path, vision=True)
+    text_plan = ENGINE_BUILDERS["tensorfold"](hw=hw_16g, catalog=cat, prefix=tmp_path, vision=False)
+    assert vis_plan.serve.env["TF_NEMOCHONK_VRAM_RESERVE_MIB"] == "3584"
+    assert vis_plan.serve.env["TF_NEMOCHONK_VRAM_CAP_GIB"] == "10"
+    assert "TF_NEMOCHONK_VRAM_RESERVE_MIB" not in text_plan.serve.env
+    assert text_plan.serve.env["TF_NEMOCHONK_VRAM_CAP_GIB"] == "13"
+
+
 def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:
     weights = tmp_path / "weights"
     weights.mkdir()

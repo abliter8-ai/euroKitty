@@ -1,5 +1,5 @@
 diff --git a/zig/build/nemochonk_cuda.zig b/zig/build/nemochonk_cuda.zig
-index 6d1627e3..809105b5 100644
+index 6d1627e38..809105b5f 100644
 --- a/zig/build/nemochonk_cuda.zig
 +++ b/zig/build/nemochonk_cuda.zig
 @@ -23,6 +23,7 @@ pub const units = [_]Unit{
@@ -12,7 +12,7 @@ index 6d1627e3..809105b5 100644
  
 diff --git a/zig/kernels/cuda/nemochonk/nc_vision.cu b/zig/kernels/cuda/nemochonk/nc_vision.cu
 new file mode 100644
-index 00000000..07660c16
+index 000000000..07660c168
 --- /dev/null
 +++ b/zig/kernels/cuda/nemochonk/nc_vision.cu
 @@ -0,0 +1,102 @@
@@ -119,7 +119,7 @@ index 00000000..07660c16
 +    }
 +}
 diff --git a/zig/src/families/nemochonk/config.zig b/zig/src/families/nemochonk/config.zig
-index 21f2f2d3..7dffacba 100644
+index 21f2f2d37..7dffacba1 100644
 --- a/zig/src/families/nemochonk/config.zig
 +++ b/zig/src/families/nemochonk/config.zig
 @@ -304,26 +304,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
@@ -213,7 +213,7 @@ index 21f2f2d3..7dffacba 100644
 +    try std.testing.expect(vc.max_size == 1540 and vc.layers == 30);
 +}
 diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
-index 21484346..2661fae2 100644
+index 214843466..2661fae29 100644
 --- a/zig/src/families/nemochonk/cuda/backend.zig
 +++ b/zig/src/families/nemochonk/cuda/backend.zig
 @@ -44,6 +44,7 @@ pub const CudaBackend = struct {
@@ -264,7 +264,7 @@ index 21484346..2661fae2 100644
      }
  };
 diff --git a/zig/src/families/nemochonk/cuda/backend_helpers.zig b/zig/src/families/nemochonk/cuda/backend_helpers.zig
-index 523626c9..25e95694 100644
+index 523626c92..25e956941 100644
 --- a/zig/src/families/nemochonk/cuda/backend_helpers.zig
 +++ b/zig/src/families/nemochonk/cuda/backend_helpers.zig
 @@ -8,6 +8,7 @@ pub const window: u32 = 16;
@@ -276,7 +276,7 @@ index 523626c9..25e95694 100644
      first: usize = 0,
      verified: usize = 0,
 diff --git a/zig/src/families/nemochonk/cuda/cublas.zig b/zig/src/families/nemochonk/cuda/cublas.zig
-index f9a2d143..146a98e7 100644
+index f9a2d143d..146a98e75 100644
 --- a/zig/src/families/nemochonk/cuda/cublas.zig
 +++ b/zig/src/families/nemochonk/cuda/cublas.zig
 @@ -128,13 +128,18 @@ pub const Cublas = struct {
@@ -309,7 +309,7 @@ index f9a2d143..146a98e7 100644
              CUDA_R_16BF,
              @intCast(da.x_stride),
 diff --git a/zig/src/families/nemochonk/cuda/forward.zig b/zig/src/families/nemochonk/cuda/forward.zig
-index 6f03053b..d71d9955 100644
+index 6f03053b7..d71d9955c 100644
 --- a/zig/src/families/nemochonk/cuda/forward.zig
 +++ b/zig/src/families/nemochonk/cuda/forward.zig
 @@ -15,6 +15,7 @@ const Ref = kernels.Ref;
@@ -330,7 +330,7 @@ index 6f03053b..d71d9955 100644
      const b0_has_sc = (b0.ffn == .moe);
      const b0_snw: ?Ref = if (b0_has_sc) b0.ffn.moe.shortcut_norm else null;
 diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
-index fae16ebf..6eee1dc5 100644
+index fae16ebfa..6eee1dc50 100644
 --- a/zig/src/families/nemochonk/cuda/kernels.zig
 +++ b/zig/src/families/nemochonk/cuda/kernels.zig
 @@ -45,7 +45,7 @@ pub const Exl3GroupedArgs = kt.Exl3GroupedArgs;
@@ -343,7 +343,7 @@ index fae16ebf..6eee1dc5 100644
      const aligned = try gpa.alignedAlloc(u8, .@"8", raw.len);
      defer gpa.free(aligned);
 diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
-index 78254419..0b5fcbc8 100644
+index 78254419c..0b5fcbc8d 100644
 --- a/zig/src/families/nemochonk/cuda/serve_engine.zig
 +++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
 @@ -14,7 +14,7 @@ pub const families: []const api.Family = &.{
@@ -538,7 +538,7 @@ index 78254419..0b5fcbc8 100644
          error.ContextFull => "NemoChonk CUDA: sequence length exceeds configured --context",
          error.SnapshotIncompatible => "NemoChonk CUDA: cached prompt state is incompatible with current engine settings",
 diff --git a/zig/src/families/nemochonk/cuda/shards.zig b/zig/src/families/nemochonk/cuda/shards.zig
-index a26b1c3c..31a8cb1f 100644
+index a26b1c3c8..31a8cb1fa 100644
 --- a/zig/src/families/nemochonk/cuda/shards.zig
 +++ b/zig/src/families/nemochonk/cuda/shards.zig
 @@ -36,7 +36,7 @@ pub const TensorLoc = struct {
@@ -594,10 +594,10 @@ index a26b1c3c..31a8cb1f 100644
                  for (value.shape[0..value.rank], 0..) |dim, i| {
 diff --git a/zig/src/families/nemochonk/cuda/vision.zig b/zig/src/families/nemochonk/cuda/vision.zig
 new file mode 100644
-index 00000000..4bc1fbee
+index 000000000..8bf1bf05e
 --- /dev/null
 +++ b/zig/src/families/nemochonk/cuda/vision.zig
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,208 @@
 +// Pixtral ViT for NemoChonk. The tower is shared, but projected rows belong to one lane until release.
 +const std = @import("std");
 +const cuda = @import("cuda");
@@ -649,7 +649,7 @@ index 00000000..4bc1fbee
 +        last = @as(usize, im.at) + im.tokens;
 +        if (im.pixels.len != 0) {
 +            if (left != 0 or im.gh < 2 or im.gw < 2 or im.gh > 110 or im.gw > 110 or (im.gh | im.gw) & 1 != 0) return error.BadImagePatches;
-+            if (im.pixels.len != im.gh * im.gw * patch) return error.BadImagePatches;
++            if (im.pixels.len != @as(usize, im.gh) * im.gw * patch) return error.BadImagePatches;
 +            left = im.gh * im.gw / 4;
 +            if (left > budget - total) return error.ImageTokensExceeded;
 +            total += left;
@@ -730,14 +730,16 @@ index 00000000..4bc1fbee
 +    }
 +
 +    fn image(v: *const Vision, im: Image, dst: u64) !void {
-+        const n = im.gh * im.gw;
-+        const tokens = n / 4;
++        const n: u32 = @as(u32, im.gh) * im.gw;
++        const tokens: u32 = n / 4;
 +        const s = v.s;
 +        const w = &v.weights;
 +        const stride: u64 = @as(u64, n) * D * 2;
 +        // Reuse six D-wide buffers for Q/K/V + attention and for the two 3D-wide FFN projections.
-+        const chunk = @min(n, 1024);
-+        var tmp = try Buffer.alloc(v.module.d, 8 * stride + 6 * chunk * n);
++        const chunk: u32 = @min(n, 1024);
++        const scores_bytes: u64 = @as(u64, 4) * chunk * n;
++        const prob_bytes: u64 = @as(u64, 2) * chunk * n;
++        var tmp = try Buffer.alloc(v.module.d, 8 * stride + scores_bytes + prob_bytes);
 +        defer tmp.free();
 +        errdefer s.synchronize() catch {};
 +        const x = tmp.ptr;
@@ -747,7 +749,7 @@ index 00000000..4bc1fbee
 +        const val = key + stride;
 +        const attn = val + stride;
 +        const scores = x + stride * 8;
-+        const prob = scores + 4 * chunk * n;
++        const prob = scores + scores_bytes;
 +        const pixels = try v.a.alloc(u16, im.pixels.len);
 +        defer v.a.free(pixels);
 +        for (im.pixels, pixels) |f, *p| {
@@ -765,11 +767,11 @@ index 00000000..4bc1fbee
 +            try run(v.rope, s, n, .{ q, key, im.gw, v.theta });
 +            // Tile the query axis only. Every row attends to every patch without an N x N x heads allocation.
 +            for (0..16) |head| {
-+                const off = head * 128 * 2;
++                const off: u64 = @as(u64, @intCast(head)) * 128 * 2;
 +                var start: u32 = 0;
 +                while (start < n) : (start += chunk) {
 +                    const rows = @min(chunk, n - start);
-+                    const row = off + start * D * 2;
++                    const row: u64 = off + @as(u64, start) * D * 2;
 +                    if (!v.cb.gemmStrided(s, q + row, key + off, scores, true, .{ .K = 128, .N = n, .rows = rows, .x_stride = D, .y_stride = n }, true, D)) return error.PixtralGemm;
 +                    try run(v.softmax, s, rows, .{ scores, prob, n });
 +                    if (!v.cb.gemmStrided(s, prob, val + off, attn + row, false, .{ .K = n, .N = 128, .rows = rows, .x_stride = n, .y_stride = D }, false, D)) return error.PixtralGemm;
@@ -806,7 +808,7 @@ index 00000000..4bc1fbee
 +}
 diff --git a/zig/src/families/nemochonk/cuda/vision_weights.zig b/zig/src/families/nemochonk/cuda/vision_weights.zig
 new file mode 100644
-index 00000000..5edc1b29
+index 000000000..5edc1b291
 --- /dev/null
 +++ b/zig/src/families/nemochonk/cuda/vision_weights.zig
 @@ -0,0 +1,140 @@
@@ -951,7 +953,7 @@ index 00000000..5edc1b29
 +    }
 +};
 diff --git a/zig/src/families/nemochonk/cuda/weights.zig b/zig/src/families/nemochonk/cuda/weights.zig
-index 4599b121..93fb1a2b 100644
+index 4599b121d..93fb1a2b5 100644
 --- a/zig/src/families/nemochonk/cuda/weights.zig
 +++ b/zig/src/families/nemochonk/cuda/weights.zig
 @@ -907,7 +907,7 @@ pub const Model = struct {
@@ -964,7 +966,7 @@ index 4599b121..93fb1a2b 100644
                              conv_k_loc.offset += qb;
                              conv_k_loc.bytes = kb;
 diff --git a/zig/src/families/nemochonk/cuda_root.zig b/zig/src/families/nemochonk/cuda_root.zig
-index d207c77e..17eedbaa 100644
+index d207c77ec..17eedbaa1 100644
 --- a/zig/src/families/nemochonk/cuda_root.zig
 +++ b/zig/src/families/nemochonk/cuda_root.zig
 @@ -24,6 +24,7 @@ pub const backend = @import("cuda/backend.zig");
@@ -976,7 +978,7 @@ index d207c77e..17eedbaa 100644
      _ = dflash2_config;
      _ = @import("cuda/backend_helpers.zig");
 diff --git a/zig/src/server/nemochonk_text.zig b/zig/src/server/nemochonk_text.zig
-index b7090f1d..31274039 100644
+index b7090f1de..312740398 100644
 --- a/zig/src/server/nemochonk_text.zig
 +++ b/zig/src/server/nemochonk_text.zig
 @@ -16,10 +16,14 @@ const Segment = struct {
