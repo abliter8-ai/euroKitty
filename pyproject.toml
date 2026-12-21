@@ -26,6 +26,7 @@ keywords = [
 ]
 dependencies = [
     "huggingface-hub>=0.29",
+    "rich>=13.7",
 ]
 
 [project.optional-dependencies]

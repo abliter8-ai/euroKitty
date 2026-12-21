@@ -10,7 +10,7 @@ import sys
 from typing import Any
 
 from eurokitty import __version__
-from eurokitty.banner import maybe_print_banner, select_banner
+from eurokitty.banner import select_banner
 from eurokitty.catalog import load_catalog, verify_bundled_patches
 from eurokitty.clients import (
     connect_omp,
@@ -22,6 +22,13 @@ from eurokitty.detect import detect_hardware, recommend
 from eurokitty.doctor import run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
 from eurokitty.engines.base import materialise_install
+from eurokitty.ui import (
+    render_catalog,
+    render_connect,
+    render_detect,
+    render_doctor,
+    render_install,
+)
 
 DEFAULT_PREFIX = "~/.local/share/eurokitty"
 
@@ -50,7 +57,6 @@ def _prompt_choice(prompt: str, options: list[str], default: str) -> str:
 
 
 def cmd_detect(args: argparse.Namespace) -> int:
-    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     hw = detect_hardware(args.prefix)
     recs, p2 = recommend(hw, catalog)
@@ -66,33 +72,11 @@ def cmd_detect(args: argparse.Namespace) -> int:
             )
         )
         return 0
-
-    print(f"OS / Arch:      {hw.os_name} / {hw.arch}")
-    print(f"Hardware Class: {hw.hardware_class}")
-    print(f"System RAM:     {hw.ram_gib:.1f} GiB | Free Disk: {hw.free_disk_gib:.1f} GiB")
-    for g in hw.nvidia_gpus:
-        print(f"NVIDIA GPU:     {g.name} ({g.vram_gib:.1f} GiB, {g.sm_tag})")
-    for g in hw.amd_gpus:
-        kind = "APU" if g.is_apu else "dGPU"
-        print(f"AMD GPU:        {g.name} ({g.arch}, {kind})")
-    if hw.apple_silicon:
-        print(f"Apple Silicon:  {hw.apple_silicon.chip} ({hw.apple_silicon.unified_ram_gib:.1f} GiB unified)")
-
-    print("\nRecommended Phase 1 Paths:")
-    for r in recs:
-        draft_txt = f", drafter={r.drafter_default}" if r.drafter_default else ""
-        print(f"  #{r.rank} {r.engine} ({r.quant}{draft_txt})")
-        print(f"     {r.reason}")
-
-    if p2:
-        print("\nPhase 2 Roadmap (not yet active on this path):")
-        for n in p2:
-            print(f"  - {n.title}: {n.reason}")
+    render_detect(hw, recs, p2, show_banner=not args.no_banner)
     return 0
 
 
 def cmd_catalog(args: argparse.Namespace) -> int:
-    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     verify_bundled_patches(catalog)
     if args.engine:
@@ -100,33 +84,18 @@ def cmd_catalog(args: argparse.Namespace) -> int:
         if not eng:
             print(f"Unknown engine: {args.engine}", file=sys.stderr)
             return 2
-        payload: Any = eng
-    else:
-        payload = catalog
+        print(json.dumps(eng, indent=2))
+        return 0
 
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(catalog, indent=2))
         return 0
 
-    if args.engine:
-        print(json.dumps(payload, indent=2))
-        return 0
-
-    print(f"euroKitty catalog v{catalog['schema_version']} (updated {catalog['updated_at']})")
-    print("\nPhase 1 Engines:")
-    for name, info in catalog["engines"].items():
-        if info.get("phase") == 1:
-            quants = ", ".join(info.get("supported_quants", []))
-            print(f"  - {name:11s} [{info['license']}] quants: {quants}")
-    print("\nPhase 2 Engines:")
-    for name, info in catalog["engines"].items():
-        if info.get("phase") != 1:
-            print(f"  - {name:11s} [{info.get('status', 'phase2')}] {info.get('summary', '')}")
+    render_catalog(catalog, show_banner=not args.no_banner)
     return 0
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    maybe_print_banner(enabled=not args.no_banner and not args.json)
     catalog = load_catalog()
     verify_bundled_patches(catalog)
     hw = detect_hardware(args.prefix)
@@ -194,32 +163,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         print(json.dumps({"plan": plan.to_dict(), "execution": result}, indent=2))
         return 0
 
-    mode = "DRY RUN" if args.dry_run else "INSTALLED"
-    print(f"=== euroKitty {mode}: {plan.engine} ({plan.quant}) ===")
-    print(f"Prefix:  {plan.prefix}")
-    print(f"ModelID: {plan.serve.served_model_id}")
-    print(f"Vision:  {'enabled' if plan.serve.vision_enabled else 'disabled'}")
-    print("\nUpstream Licenses:")
-    for note in plan.license_notes:
-        print(f"  - {note}")
-    if plan.warnings:
-        print("\nNotes:")
-        for w in plan.warnings:
-            print(f"  ! {w}")
-    print("\nDownloads:")
-    for step in result["download_steps"]:
-        print(f"  {step}")
-    if result["engine_steps"]:
-        print("\nEngine Setup:")
-        for step in result["engine_steps"]:
-            print(f"  {step}")
-    if result["post_steps"]:
-        print("\nPost-Download Setup:")
-        for step in result["post_steps"]:
-            print(f"  {step}")
-    print(f"\nLauncher: {result['serve_script_path']}")
-    if result["systemd_path"]:
-        print(f"Systemd:  {result['systemd_path']}")
+    render_install(plan, result, show_banner=not args.no_banner)
     return 0
 
 
@@ -237,7 +181,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    maybe_print_banner(enabled=not args.no_banner and not args.json)
     report = run_doctor(
         str(_default_prefix(args.prefix)),
         verify_checksums=args.verify_checksums,
@@ -246,16 +189,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        status = "PASS" if report["passed"] else "FAIL"
-        print(f"euroKitty doctor [{status}] prefix={report['prefix']}")
-        for chk in report["checks"]:
-            mark = "OK" if chk["passed"] else "FAIL"
-            print(f"  [{mark}] {chk['name']}: {chk['detail']}")
+        render_doctor(report, show_banner=not args.no_banner)
     return 0 if report["passed"] else 1
 
 
 def cmd_connect(args: argparse.Namespace) -> int:
-    maybe_print_banner(enabled=not args.no_banner and not args.json)
     prefix = _default_prefix(args.prefix)
     endpoint = resolve_endpoint(prefix, base_url=args.base_url, model_id=args.model_id)
     target = "openwebui" if args.target == "owui" else args.target
@@ -270,15 +208,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(res, indent=2))
             return 0
-        mode = "DRY RUN" if args.dry_run else "CONNECTED"
-        print(f"=== euroKitty {mode}: omp ===")
-        print(f"Endpoint: {endpoint.base_url} (model: {endpoint.model_id})")
-        print(f"Config:   {res['omp_config']}")
-        for act in res["actions"]:
-            print(f"  - {act}")
-        print("\nNext:")
-        for nxt in res["next_commands"]:
-            print(f"  {nxt}")
+        render_connect(endpoint, res, show_banner=not args.no_banner)
         return 0
 
     if args.owui_url and not args.install:
@@ -302,14 +232,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2))
         return 0
-    mode = "DRY RUN" if args.dry_run else "READY"
-    print(f"=== euroKitty {mode}: Open WebUI ({res['mode']}) ===")
-    print(f"UI URL:   {res['owui_url']}")
-    print(f"Backend:  {res['openai_api_base_url'] if 'openai_api_base_url' in res else res['configured_url']}")
-    if "command" in res:
-        print(f"Docker:   {res['command']}")
-    if "launcher_path" in res:
-        print(f"Launcher: {res['launcher_path']}")
+    render_connect(endpoint, res, show_banner=not args.no_banner)
     return 0
 
 
@@ -332,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ban = sub.add_parser("banner", help="Print the euroKitty terminal banner")
-    p_ban.add_argument("--style", choices=("auto", "ansi", "ascii", "poster"), default="auto")
+    p_ban.add_argument("--style", choices=("auto", "image", "iterm2", "ascii", "poster"), default="auto")
     p_ban.set_defaults(func=cmd_banner)
 
     p_det = sub.add_parser("detect", help="Detect hardware and recommend Phase 1 engines")
