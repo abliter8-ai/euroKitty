@@ -12,6 +12,12 @@ from typing import Any
 from eurokitty import __version__
 from eurokitty.banner import maybe_print_banner, select_banner
 from eurokitty.catalog import load_catalog, verify_bundled_patches
+from eurokitty.clients import (
+    connect_omp,
+    connect_openwebui_existing,
+    install_openwebui,
+    resolve_endpoint,
+)
 from eurokitty.detect import detect_hardware, recommend
 from eurokitty.doctor import run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
@@ -248,6 +254,65 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 1
 
 
+def cmd_connect(args: argparse.Namespace) -> int:
+    maybe_print_banner(enabled=not args.no_banner and not args.json)
+    prefix = _default_prefix(args.prefix)
+    endpoint = resolve_endpoint(prefix, base_url=args.base_url, model_id=args.model_id)
+    target = "openwebui" if args.target == "owui" else args.target
+
+    if target == "omp":
+        res = connect_omp(
+            endpoint,
+            omp_config=Path(args.omp_config),
+            install=args.install,
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        mode = "DRY RUN" if args.dry_run else "CONNECTED"
+        print(f"=== euroKitty {mode}: omp ===")
+        print(f"Endpoint: {endpoint.base_url} (model: {endpoint.model_id})")
+        print(f"Config:   {res['omp_config']}")
+        for act in res["actions"]:
+            print(f"  - {act}")
+        print("\nNext:")
+        for nxt in res["next_commands"]:
+            print(f"  {nxt}")
+        return 0
+
+    if args.owui_url and not args.install:
+        res = connect_openwebui_existing(
+            endpoint,
+            owui_url=args.owui_url,
+            owui_token=args.owui_token,
+            docker_host=args.docker_host,
+            dry_run=args.dry_run,
+        )
+    else:
+        res = install_openwebui(
+            endpoint,
+            prefix=prefix,
+            method=args.method,
+            variant=args.variant,
+            owui_port=args.owui_port,
+            dry_run=args.dry_run,
+        )
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    mode = "DRY RUN" if args.dry_run else "READY"
+    print(f"=== euroKitty {mode}: Open WebUI ({res['mode']}) ===")
+    print(f"UI URL:   {res['owui_url']}")
+    print(f"Backend:  {res['openai_api_base_url'] if 'openai_api_base_url' in res else res['configured_url']}")
+    if "command" in res:
+        print(f"Docker:   {res['command']}")
+    if "launcher_path" in res:
+        print(f"Launcher: {res['launcher_path']}")
+    return 0
+
+
 def cmd_banner(args: argparse.Namespace) -> int:
     banner = select_banner(style=args.style)
     sys.stdout.write(banner)
@@ -311,6 +376,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--live-url", default=None)
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_con = sub.add_parser("connect", help="Install or wire omp (omp.sh) or Open WebUI to euroKitty")
+    p_con.add_argument("target", choices=("omp", "openwebui", "owui"))
+    p_con.add_argument("--prefix", default=DEFAULT_PREFIX)
+    p_con.add_argument("--base-url", default=None, help="OpenAI-compatible /v1 endpoint override")
+    p_con.add_argument("--model-id", default=None, help="Served model ID override")
+    p_con.add_argument("--install", action="store_true", help="Install client before configuring")
+    p_con.add_argument("--omp-config", default="~/.omp/agent/models.yml")
+    p_con.add_argument("--owui-url", default=None, help="Existing Open WebUI URL to wire via API")
+    p_con.add_argument("--owui-token", default=None, help="Open WebUI admin API key (or set OWUI_API_KEY)")
+    p_con.add_argument("--docker-host", action="store_true", help="Rewrite localhost/127.0.0.1 to host.docker.internal")
+    p_con.add_argument("--method", choices=("docker", "uvx"), default="docker")
+    p_con.add_argument("--variant", choices=("slim", "main"), default="slim")
+    p_con.add_argument("--owui-port", type=int, default=3000)
+    p_con.add_argument("--dry-run", action="store_true")
+    p_con.add_argument("--json", action="store_true")
+    p_con.set_defaults(func=cmd_connect)
 
     return parser
 

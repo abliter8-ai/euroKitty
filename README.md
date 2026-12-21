@@ -42,13 +42,31 @@ Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mist
 ## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="Quickstart" height="58">
 
 ```bash
-uv tool install --with hf-xet --from git+https://github.com/abliter8-ai/euroKitty.git eurokitty
+# Install from PyPI (alpha) or GitHub main
+uv tool install --prerelease=allow --with hf-xet euroKitty
+# or from GitHub: uv tool install --with hf-xet --from git+https://github.com/abliter8-ai/euroKitty.git eurokitty
 # or bootstrap with: curl -fsSL https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/install.sh | sh
 
 eurokitty detect
 eurokitty install --yes --ablate
 eurokitty serve
 eurokitty doctor --live-url http://127.0.0.1:8080
+```
+
+### Optional: Connect `omp` (`omp.sh`) or Open WebUI
+
+Wire your running `euroKitty` endpoint directly into the terminal coding agent [`omp`](https://omp.sh/docs/quickstart) or [`Open WebUI`](https://docs.openwebui.com/getting-started/quick-start) (either installing fresh or connecting an existing setup; see also [scripts/connect-clients.sh](scripts/connect-clients.sh)):
+
+```bash
+# Install omp and add the eurokitty provider to ~/.omp/agent/models.yml (or omit --install if already installed)
+eurokitty connect omp --install
+
+# Launch Open WebUI wired to euroKitty via Docker (:slim) or Python uvx
+eurokitty connect openwebui --install --method docker
+eurokitty connect openwebui --install --method uvx
+
+# Or register euroKitty inside an existing Open WebUI instance
+eurokitty connect openwebui --owui-url http://127.0.0.1:3000 --owui-token "$OWUI_API_KEY"
 ```
 
 <a name="where-it-works"></a>
