@@ -99,8 +99,7 @@ def build_crucible_plan(
             "--draft-overlay-sha256",
             draft_sha,
         ]
-        if vision:
-            serve_args.append("--vision")
+        serve_args.append("--vision" if vision else "--no-vision")
         serve_env: dict[str, str] = {}
     else:
         fork = eng["c4_fork"]
@@ -132,8 +131,7 @@ def build_crucible_plan(
             "--draft-overlay-sha256",
             draft_sha,
         ]
-        if vision:
-            serve_args.append("--vision")
+        serve_args.append("--vision" if vision else "--no-vision")
         serve_env = {
             "IP575_GSQ_DIR": str(overlay_dir / "overlays" / "c4"),
             "IP575_DRAFT_OVERLAY": str(draft_overlay),

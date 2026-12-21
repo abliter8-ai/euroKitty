@@ -476,3 +476,24 @@ def test_doctor_and_cli_smoke(
     serve_flat = " ".join(capsys.readouterr().out.replace("\\\n", " ").split())
     assert "--vision off" in serve_flat
     assert cli_main(["doctor", "--prefix", str(tmp_path)]) == 0
+
+
+def test_strix_halo_64gb_faf_and_crucible_configs(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_64 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=32768, is_apu=True)],
+    )
+    faf_plan = ENGINE_BUILDERS["faf"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=False, vision=True)
+    faf_conf = next(iter(faf_plan.serve.config_files.values()))
+    assert "low-memory = adapt" in faf_conf
+    assert "prompt-cache = on" in faf_conf
+    assert faf_plan.serve.args[faf_plan.serve.args.index("--total-slots") + 1] == "4"
+    assert faf_plan.serve.args[faf_plan.serve.args.index("--total-capacity") + 1] == "65536"
+
+    cruc_plan = ENGINE_BUILDERS["crucible"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=False, vision=False)
+    assert "--no-vision" in cruc_plan.serve.args
+    assert "--vision" not in cruc_plan.serve.args

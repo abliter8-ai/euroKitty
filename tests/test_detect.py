@@ -85,10 +85,14 @@ def test_strix_halo_64gb_prefers_gufo() -> None:
     )
     assert hw.hardware_class == "strix_halo"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["gufo", "llamacpp", "faf", "crucible"]
+    assert [r.engine for r in recs] == ["gufo", "faf", "crucible", "llamacpp"]
     assert recs[0].quant == "3.16bpw"
     assert recs[0].drafter_default == "s125"
-    assert "96-128 GB UMA" in recs[2].notes
+    assert recs[1].engine == "faf"
+    assert "low-memory=adapt" in recs[1].notes
+    assert recs[2].engine == "crucible"
+    assert recs[2].vision_default is False
+    assert "--no-vision" in recs[2].notes
     assert p2 == []
 
 

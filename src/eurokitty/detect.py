@@ -328,13 +328,18 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 "stock 28.7 GiB GTT pool (proven proof of concept at 205-214 tok/s prefill and 6.3-11.8 tok/s MTP code)."
             )
         else:
-            gufo_reason = (
-                "32 GB Ryzen AI laptops and 64 GB Strix Halo mini-PCs cannot hold 60.6-70.5 GiB "
-                "deployments without falling off a cliff onto SSD expert streaming; Gufo nemochonk_exl3 "
-                f"at {gufo_quant} (26.5 GiB at 2.18bpw / 39.7-49.2 GiB at 3.16bpw) keeps the full 95B "
-                "model, built-in 6 bpw Pixtral vision, and s125 MTP 100% RAM-resident at 46-58 tok/s "
-                "with optional 2.3 MB --lora abliteration."
-            )
+            if hw.ram_gib < 56.0:
+                gufo_reason = (
+                    "32 GB Strix Halo unified memory cannot hold 50.3-56.6 GiB native 4-bit 95B packs without swap; "
+                    "Gufo nemochonk_exl3 at 2.18bpw (26.5 GiB) keeps the full 95B model, built-in 6 bpw Pixtral "
+                    "vision, and s125 MTP 100% RAM-resident at 46-58 tok/s with optional 2.3 MB --lora abliteration."
+                )
+            else:
+                gufo_reason = (
+                    "64 GB Strix Halo (39.7-49.2 GiB at 3.16bpw) leaves 15-24 GiB RAM headroom for full 6 bpw Pixtral "
+                    "vision and in-RAM KV without SSD spill (46-58 tok/s solo, 385-458 tok/s C=8); native faf and "
+                    "Crucible also run on 64 GB with tighter KV headroom."
+                )
         recs.append(
             Recommendation(
                 rank=1,
@@ -344,34 +349,43 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 reason=gufo_reason,
             )
         )
-        recs.append(
-            Recommendation(
-                rank=2,
-                engine="llamacpp",
-                quant="mix-d200",
-                reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
-            )
-        )
         if cls == "strix_halo" and hw.ram_gib >= 56.0:
-            note_96 = "96-128 GB UMA recommended to avoid SSD swap/expert streaming."
             recs.append(
                 Recommendation(
-                    rank=3,
+                    rank=2,
                     engine="faf",
                     quant="speedy_ht4",
                     drafter_default="mtp-d2",
-                    notes=note_96,
-                    reason="Alternative native Strix Halo engine; 96-128 GB UMA is recommended to avoid swap/expert streaming.",
+                    notes="64 GB UMA uses low-memory=adapt + NVMe prompt-cache spill (50.3 GiB text / 53.5 GiB + vision.faf); 96-128 GB adds ~47 GiB in-RAM prompt cache.",
+                    reason="Native Strix Halo engine (~75-81 tok/s) fits 64 GB UMA cleanly via low-memory=adapt and disk-backed NVMe prompt cache.",
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=3,
+                    engine="crucible",
+                    quant="c4",
+                    vision_default=False,
+                    drafter_default="c4-mtp-d5-s125",
+                    notes="64 GB UMA defaults to --no-vision (56.6 GiB) + SSD KV spill; pass --vision on 96-128 GB UMA (60.2 GiB + 68.9 GiB free).",
+                    reason="Native Strix Halo Crucible C4 (83-89 tok/s) fits 64 GB UMA text-only (--no-vision, 56.6 GiB) with SSD KV spill and per-request --ablate.",
                 )
             )
             recs.append(
                 Recommendation(
                     rank=4,
-                    engine="crucible",
-                    quant="c4",
-                    drafter_default="c4-mtp-d5-s125",
-                    notes=note_96,
-                    reason="Alternative C4 overlay engine with BF16 vision and s125 MTP; 96-128 GB UMA is recommended to avoid swap/expert streaming.",
+                    engine="llamacpp",
+                    quant="mix-d200",
+                    reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
+                )
+            )
+        else:
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="llamacpp",
+                    quant="mix-d200",
+                    reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
                 )
             )
     elif cls == "dgx_spark":
