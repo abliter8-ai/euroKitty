@@ -82,8 +82,11 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "pack_exl3.py" in res["post_steps"][0]
     elif engine == "tensorfold":
         assert "tensorfold-nemochonk-lora.patch" in res["engine_steps"][0]
+        assert "tensorfold-nemochonk-cuda-vision.patch" in res["engine_steps"][0]
         assert "build_tensorfold_ablit_view" in res["post_steps"][0]
-        assert "--mtp-depth 2" in flat
+        assert "TF_NEMOCHONK_MTP=1" in flat
+        assert "--mtp-depth" not in flat
+        assert "--vision" in flat
     elif engine == "faf":
         conf = next(iter(res["config_files"].values()))
         assert "vision = on" in conf
@@ -103,6 +106,31 @@ def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
     cat = load_catalog()
     with pytest.raises(ValueError, match="2.18bpw"):
         ENGINE_BUILDERS["strata"](hw=_hw_for_engine("strata"), catalog=cat, prefix=tmp_path, quant="3.16bpw")
+
+
+@pytest.mark.parametrize("vision", [False, True])
+@pytest.mark.parametrize("ablate", [False, True])
+def test_tensorfold_vision_and_lora_patch_matrix(tmp_path: Path, vision: bool, ablate: bool) -> None:
+    cat = load_catalog()
+    plan = ENGINE_BUILDERS["tensorfold"](
+        hw=_hw_for_engine("tensorfold"),
+        catalog=cat,
+        prefix=tmp_path,
+        vision=vision,
+        ablate=ablate,
+    )
+    build_script = plan.engine_install_cmds[0].cmd[-1]
+    exl3 = "tensorfold_nemochonk_exl3.patch"
+    vision_patch = "tensorfold-nemochonk-cuda-vision.patch"
+    lora = "tensorfold-nemochonk-lora.patch"
+    assert (vision_patch in build_script) is vision
+    assert (lora in build_script) is ablate
+    expected = [exl3] + ([vision_patch] if vision else []) + ([lora] if ablate else [])
+    positions = [build_script.index(patch) for patch in expected]
+    assert positions == sorted(positions)
+    assert ("--vision" in plan.serve.args) is vision
+    assert plan.serve.vision_enabled is vision
+    assert plan.serve.env["TF_NEMOCHONK_MTP"] == "1"
 
 
 def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:

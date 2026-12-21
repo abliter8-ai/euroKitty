@@ -27,10 +27,12 @@ def test_all_exl3_tiers_have_paired_peft_loras() -> None:
 def test_bundled_patches_verify_and_detect_tampering() -> None:
     cat = load_catalog()
     digests = verify_bundled_patches(cat)
-    assert len(digests) == 5
+    assert len(digests) == 6
+    vision = "patches/tensorfold/tensorfold-nemochonk-cuda-vision.patch"
+    assert cat["engines"]["tensorfold"]["supports_vision"] is True
+    assert digests[vision] == cat["bundled_patches"][vision]["sha256"]
 
     tampered = copy.deepcopy(cat)
-    first_key = next(iter(tampered["bundled_patches"]))
-    tampered["bundled_patches"][first_key]["sha256"] = "0" * 64
+    tampered["bundled_patches"][vision]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_bundled_patches(tampered)

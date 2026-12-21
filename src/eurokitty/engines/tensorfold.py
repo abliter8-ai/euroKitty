@@ -22,7 +22,6 @@ def build_tensorfold_plan(
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
-    del vision  # TensorFold EXL3 patch serves text/tools/MTP/DFlash2.
     eng = catalog["engines"]["tensorfold"]
     chosen_quant = quant or eng["default_quant"]
     if chosen_quant not in eng["supported_quants"]:
@@ -77,6 +76,11 @@ def build_tensorfold_plan(
         sm = str(max(g.sm_num for g in hw.nvidia_gpus))
 
     commit = eng["pinned_commit"]
+    apply_vision_cmd = (
+        f'git -C {tf_dir} apply "$PKG_DIR/patches/tensorfold/tensorfold-nemochonk-cuda-vision.patch"; '
+        if vision
+        else ""
+    )
     apply_lora_cmd = (
         f"git -C {tf_dir} apply \"$PKG_DIR/patches/tensorfold/tensorfold-nemochonk-lora.patch\"; "
         if ablate
@@ -88,6 +92,7 @@ def build_tensorfold_plan(
         f"if [ ! -d {tf_dir}/.git ]; then git clone {eng['repo_url']} {tf_dir}; fi; "
         f"git -C {tf_dir} fetch origin && git -C {tf_dir} checkout -f {commit} && git -C {tf_dir} clean -fd; "
         f"git -C {tf_dir} apply \"$PKG_DIR/patches/tensorfold/tensorfold_nemochonk_exl3.patch\"; "
+        f"{apply_vision_cmd}"
         f"{apply_lora_cmd}"
         f"cd {tf_dir} && zig build nemochonk-cuda-serve -Dnemochonk-nvcc=$(command -v nvcc) "
         f"-Dnemochonk-sm={sm} -Doptimize=ReleaseFast"
@@ -96,7 +101,11 @@ def build_tensorfold_plan(
         BuildCommand(
             cwd=str(prefix),
             cmd=("bash", "-c", build_script),
-            description=f"Build TensorFold CUDA ({commit[:9]}, sm_{sm})" + (" + PEFT LoRA patch" if ablate else ""),
+            description=(
+                f"Build TensorFold CUDA ({commit[:9]}, sm_{sm})"
+                + (" + Pixtral vision patch" if vision else "")
+                + (" + PEFT LoRA patch" if ablate else "")
+            ),
         ),
     )
 
@@ -133,12 +142,14 @@ def build_tensorfold_plan(
         "--port",
         str(port),
     ]
+    if vision:
+        args.append("--vision")
     if chosen_drafter == "dflash2-exl3-8bpw":
         args.extend(["--drafter", str(dflash_dir)])
-    else:
-        args.extend(["--mtp-depth", "2"])
 
     env: dict[str, str] = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    if chosen_drafter == "s125":
+        env["TF_NEMOCHONK_MTP"] = "1"
     if hw.nvidia_gpus and not hw.is_dgx_spark and hw.max_nvidia_vram_gib < 40.0:
         cap = max(8, int(hw.max_nvidia_vram_gib) - 2)
         env["TF_NEMOCHONK_VRAM_CAP_GIB"] = str(cap)
@@ -162,7 +173,7 @@ def build_tensorfold_plan(
             work_dir=str(prefix / "run"),
             health_url=f"http://{host}:{port}/health",
             served_model_id=f"NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-{chosen_quant}",
-            vision_enabled=False,
+            vision_enabled=vision,
         ),
         license_notes=(
             f"ashhart/TensorFold is licensed under {eng['license']}.",
