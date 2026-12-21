@@ -1,0 +1,1000 @@
+diff --git a/zig/build/nemochonk_cuda.zig b/zig/build/nemochonk_cuda.zig
+index 6d1627e38..809105b5f 100644
+--- a/zig/build/nemochonk_cuda.zig
++++ b/zig/build/nemochonk_cuda.zig
+@@ -23,6 +23,7 @@ pub const units = [_]Unit{
+     .{ .key = "lbf11_gemv", .src = "nc_lbf11_gemv.cu" },
+     .{ .key = "lbf11_sk", .src = "nc_lbf11_sk.cu" },
+     .{ .key = "dflash2", .src = "nc_dflash2.cu" },
++    .{ .key = "vision", .src = "nc_vision.cu" },
+     .{ .key = "exl3", .src = "nc_exl3.cu" },
+ };
+ 
+diff --git a/zig/kernels/cuda/nemochonk/nc_vision.cu b/zig/kernels/cuda/nemochonk/nc_vision.cu
+new file mode 100644
+index 000000000..07660c168
+--- /dev/null
++++ b/zig/kernels/cuda/nemochonk/nc_vision.cu
+@@ -0,0 +1,102 @@
++// Pixtral ViT. Each image has its own bidirectional attention domain.
++#include <cuda_bf16.h>
++#include <stdint.h>
++using bf = __nv_bfloat16;
++
++template<bool Max>
++__device__ float reduce256(float x) {
++    __shared__ float warp[8];
++    const unsigned lane = threadIdx.x % 32;
++    for (int d = 16; d; d >>= 1) {
++        float y = __shfl_down_sync(0xffffffff, x, d);
++        x = Max ? fmaxf(x, y) : x + y;
++    }
++    if (!lane) warp[threadIdx.x / 32] = x;
++    __syncthreads();
++    x = warp[lane % 8];
++    __syncthreads();
++    for (int d = 4; d; d >>= 1) {
++        float y = __shfl_xor_sync(0xffffffff, x, d);
++        x = Max ? fmaxf(x, y) : x + y;
++    }
++    return x;
++}
++
++extern "C" __global__ void nc_vis_norm(const bf *x, const bf *w, bf *y, float eps) {
++    unsigned i = blockIdx.x * 2048 + threadIdx.x;
++    float a[8], sum = 0;
++    #pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        a[j] = float(x[i + j * 256]);
++        sum += a[j] * a[j];
++    }
++    float inv = rsqrtf(reduce256<false>(sum) / 2048.f + eps);
++    #pragma unroll
++    for (int j = 0; j < 8; ++j)
++        y[i + j * 256] = __float2bfloat16(a[j] * inv * float(w[threadIdx.x + j * 256]));
++}
++
++extern "C" __global__ void nc_vis_rope(bf *q, bf *k, unsigned gw, float theta) {
++    unsigned r = blockIdx.x, j = threadIdx.x % 64;
++    unsigned coord = j < 32 ? r / gw : r % gw;
++    float sn, cs;
++    sincosf(coord * powf(theta, -float(4 * (j % 32) + 2 * (j / 32)) / 128.f), &sn, &cs);
++    for (unsigned i = threadIdx.x * 2; i < 2048; i += 512) {
++        unsigned p = r * 2048 + i;
++        float a = float(q[p]), b = float(q[p + 1]), c = float(k[p]), d = float(k[p + 1]);
++        q[p] = __float2bfloat16(a * cs - b * sn);
++        q[p + 1] = __float2bfloat16(a * sn + b * cs);
++        k[p] = __float2bfloat16(c * cs - d * sn);
++        k[p + 1] = __float2bfloat16(c * sn + d * cs);
++    }
++}
++
++extern "C" __global__ void nc_vis_softmax(float *scores, bf *prob, unsigned n) {
++    scores += blockIdx.x * n;
++    prob += blockIdx.x * n;
++    float top = -__int_as_float(0x7f800000);
++    for (unsigned i = threadIdx.x; i < n; i += 256) top = fmaxf(top, scores[i]);
++    top = reduce256<true>(top);
++    float sum = 0;
++    for (unsigned i = threadIdx.x; i < n; i += 256) {
++        scores[i] = expf((scores[i] - top) * 0.08838834764831845f);
++        sum += scores[i];
++    }
++    float inv = 1.f / reduce256<false>(sum);
++    for (unsigned i = threadIdx.x; i < n; i += 256) prob[i] = __float2bfloat16(scores[i] * inv);
++}
++
++// Full 256-element blocks for all three fixed widths (2048, 6144, 3072).
++extern "C" __global__ void nc_vis_add(bf *x, const bf *u) {
++    unsigned i = blockIdx.x * 256 + threadIdx.x;
++    x[i] = __float2bfloat16(float(x[i]) + float(u[i]));
++}
++
++extern "C" __global__ void nc_vis_swiglu(bf *gate, const bf *up) {
++    unsigned i = blockIdx.x * 256 + threadIdx.x;
++    float g = float(gate[i]);
++    gate[i] = __float2bfloat16((g / (1.f + expf(-g))) * float(up[i]));
++}
++
++extern "C" __global__ void nc_vis_gelu(bf *x) {
++    unsigned i = blockIdx.x * 256 + threadIdx.x;
++    float a = float(x[i]);
++    x[i] = __float2bfloat16(0.5f * a * (1.f + tanhf(0.7978845608f * (a + 0.044715f * a * a * a))));
++}
++
++// F.unfold with channel-major 2x2 neighborhoods.
++extern "C" __global__ void nc_vis_merge(const bf *x, bf *out, unsigned gw) {
++    unsigned t = blockIdx.x;
++    unsigned r = (t / (gw / 2)) * 2 * gw + (t % (gw / 2)) * 2;
++    for (unsigned c = threadIdx.x; c < 2048; c += 256) {
++        for (unsigned j = 0; j < 4; ++j)
++            out[(t * 2048 + c) * 4 + j] = x[(r + j / 2 * gw + j % 2) * 2048 + c];
++    }
++}
++
++extern "C" __global__ void nc_vis_scatter(const uint4 *emb, uint4 *streams) {
++    for (unsigned i = threadIdx.x; i < 384; i += 256) {
++        uint4 v = emb[blockIdx.x * 384 + i];
++        for (unsigned s = 0; s < 3; ++s) streams[(blockIdx.x * 3 + s) * 384 + i] = v;
++    }
++}
+diff --git a/zig/src/families/nemochonk/config.zig b/zig/src/families/nemochonk/config.zig
+index 21f2f2d37..7dffacba1 100644
+--- a/zig/src/families/nemochonk/config.zig
++++ b/zig/src/families/nemochonk/config.zig
+@@ -304,26 +304,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
+             c.mtp = mc;
+         }
+     }
+-    if (root.get("vision_encoder")) |vev| {
+-        if (vev == .object) {
+-            const vo = vev.object;
+-            var vc = VisionConfig{};
+-            vc.hidden = try getInt(vo, "hidden_size", vc.hidden);
+-            vc.intermediate = try getInt(vo, "intermediate_size", vc.intermediate);
+-            vc.layers = try getInt(vo, "num_hidden_layers", vc.layers);
+-            vc.heads = try getInt(vo, "num_attention_heads", vc.heads);
+-            if (vc.heads > 0) vc.head_dim = vc.hidden / vc.heads;
+-            vc.patch = try getInt(vo, "patch_size", vc.patch);
+-            vc.merge = try getInt(vo, "spatial_merge_size", vc.merge);
+-            vc.max_size = try getInt(vo, "max_image_size", try getInt(vo, "image_size", vc.max_size));
+-            vc.rope_theta = try getFloat(vo, "rope_theta", vc.rope_theta);
+-            vc.pre_proj_norm = try getBool(vo, "add_pre_mm_projector_layer_norm", vc.pre_proj_norm);
+-            vc.img_token = try getInt(vo, "image_token_id", vc.img_token);
+-            vc.img_break_token = try getInt(vo, "image_break_token_id", vc.img_break_token);
+-            vc.img_end_token = try getInt(vo, "image_end_token_id", vc.img_end_token);
+-            c.vision = vc;
+-        }
+-    }
++    c.vision = try parseVision(root);
+ 
+     // Parse hybrid_layer_pattern into decoder blocks
+     var nb: u32 = 0;
+@@ -401,6 +382,36 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
+     return c;
+ }
+ 
++fn parseVision(root: std.json.ObjectMap) !?VisionConfig {
++    if (root.get("vision_encoder") orelse root.get("vision_config")) |vev| {
++        if (vev == .object) {
++            const vo = vev.object;
++            var vc = VisionConfig{};
++            vc.hidden = try getInt(vo, "hidden_size", vc.hidden);
++            vc.intermediate = try getInt(vo, "intermediate_size", vc.intermediate);
++            vc.layers = try getInt(vo, "num_hidden_layers", vc.layers);
++            vc.heads = try getInt(vo, "num_attention_heads", vc.heads);
++            if (vc.heads > 0) vc.head_dim = vc.hidden / vc.heads;
++            vc.patch = try getInt(vo, "patch_size", vc.patch);
++            vc.merge = try getInt(vo, "spatial_merge_size", vc.merge);
++            vc.max_size = try getInt(vo, "max_image_size", try getInt(vo, "image_size", vc.max_size));
++            vc.rope_theta = try getFloat(vo, "rope_theta", vc.rope_theta);
++            vc.pre_proj_norm = try getBool(vo, "add_pre_mm_projector_layer_norm", vc.pre_proj_norm);
++            vc.img_token = try getInt(vo, "image_token_id", vc.img_token);
++            vc.img_break_token = try getInt(vo, "image_break_token_id", vc.img_break_token);
++            vc.img_end_token = try getInt(vo, "image_end_token_id", vc.img_end_token);
++            vc.merge = try getInt(root, "spatial_merge_size", vc.merge);
++            vc.pre_proj_norm = try getBool(root, "add_pre_mm_projector_layer_norm", vc.pre_proj_norm);
++            vc.img_token = try getInt(root, "image_token_id", vc.img_token);
++            vc.img_break_token = try getInt(root, "image_break_token_id", vc.img_break_token);
++            vc.img_end_token = try getInt(root, "image_end_token_id", vc.img_end_token);
++            return vc;
++        }
++    }
++
++    return null;
++}
++
+ pub fn parseHf(a: std.mem.Allocator, bytes: []const u8) !Config {
+     var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+     defer parsed.deinit();
+@@ -410,6 +421,7 @@ pub fn parseHf(a: std.mem.Allocator, bytes: []const u8) !Config {
+ 
+     var c = Config{};
+     c.hf_keys = true;
++    c.vision = try parseVision(root);
+     if (root.get("quantization_config")) |qv| if (qv == .object) {
+         if (qv.object.get("quant_method")) |qm| if (qm == .string and std.mem.eql(u8, qm.string, "exl3")) {
+             c.exl3_quant = true;
+@@ -608,3 +620,16 @@ test "parse Pixtral vision_encoder section in params.json" {
+     try std.testing.expectEqual(@as(u32, 12), vc.img_break_token);
+     try std.testing.expectEqual(@as(u32, 13), vc.img_end_token);
+ }
++
++test "HF Pixtral shares top-level image markers with EXL3 and embedded MTP" {
++    const c = try parseAny(std.testing.allocator,
++        \\{"model_type":"nemochonk","image_token_id":17,"image_break_token_id":18,
++        \\ "image_end_token_id":19,"vision_config":{"num_hidden_layers":30,"image_size":1540},
++        \\ "text_config":{"hybrid_layer_pattern":"M-","mtp_num_hidden_layers":1},
++        \\ "quantization_config":{"quant_method":"exl3"}}
++    );
++    try std.testing.expect(c.exl3_quant and c.mtp != null);
++    const vc = c.vision orelse return error.ExpectedVisionConfig;
++    try std.testing.expect(vc.img_token == 17 and vc.img_break_token == 18 and vc.img_end_token == 19);
++    try std.testing.expect(vc.max_size == 1540 and vc.layers == 30);
++}
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index 214843466..2661fae29 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -44,6 +44,7 @@ pub const CudaBackend = struct {
+     values: []f32,
+     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
+     next: u64 = 0,
++    vision: ?@import("vision.zig").Vision = null,
+     healthy: std.atomic.Value(bool) = .init(true),
+ 
+     pub fn ensureCtx(m: *const CudaBackend) !void {
+@@ -103,6 +104,8 @@ pub const CudaBackend = struct {
+     pub fn deinit(m: *CudaBackend) void {
+         m.ensureCtx() catch {};
+         if (m.taps) |*ts| ts.deinit();
++        for (m.slots) |*slot| if (slot.image_embeddings) |*emb| emb.free();
++        if (m.vision) |*v| v.deinit();
+         m.graphs.deinit();
+         m.slot_verify_h.free();
+         m.a.free(m.slot_h_last);
+@@ -286,6 +289,12 @@ pub const CudaBackend = struct {
+         for (prompt[pos..end]) |id| if (id >= m.model.c.vocab) return error.NemochonkTokenOutOfRange;
+ 
+         const H: usize = m.model.c.hidden;
++        const scatter: ?@import("vision.zig").Scatter = if (s.images.len > 0) blk: {
++            const v = if (m.vision) |*v| v else return error.NoVisionTower;
++            if (m.slots[slot].image_embeddings == null)
++                m.slots[slot].image_embeddings = try v.encode(s.images, s.prompt_len);
++            break :blk .{ .func = v.scatter, .images = s.images, .emb = m.slots[slot].image_embeddings.?.ptr, .start = pos };
++        } else null;
+         const need_bridge = m.use_mtp and pos > 0 and m.slots[slot].mtp_pos < pos;
+         if (need_bridge) {
+             const bid = [_]u32{prompt[pos]};
+@@ -306,7 +315,7 @@ pub const CudaBackend = struct {
+             try m.scratch.uploadMtpMeta(prompt[pos + 1 .. pos + 1 + mtp_rows], pmr, m.stream);
+         }
+ 
+-        try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{ .logits_rows = if (is_final) 1 else 0, .taps = m.tapCtx() });
++        try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{ .logits_rows = if (is_final) 1 else 0, .taps = m.tapCtx(), .scatter = scatter });
+         if (mtp_rows > 0) {
+             try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, m.scratch.ref("mtp_sync_ids"), m.scratch.ref("h_final"), m.scratch.ref("mtp_mrows"), m.scratch.ref("mtp_h_out"), null, mtp_rows, pos + mtp_rows - 1);
+         }
+@@ -574,6 +583,7 @@ pub const CudaBackend = struct {
+         if (m.taps) |*ts| ts.clearSlot(slot);
+         m.state.reset(slot, m.stream.handle) catch {};
+         m.stream.synchronize() catch {};
++        if (m.slots[slot].image_embeddings) |*emb| emb.free();
+         m.slots[slot] = .{};
+     }
+ };
+diff --git a/zig/src/families/nemochonk/cuda/backend_helpers.zig b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+index 523626c92..25e956941 100644
+--- a/zig/src/families/nemochonk/cuda/backend_helpers.zig
++++ b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+@@ -8,6 +8,7 @@ pub const window: u32 = 16;
+ 
+ pub const Slot = struct {
+     stream: ?*lanes.Stream = null,
++    image_embeddings: ?cuda.DeviceBuffer = null,
+     start: u32 = 0,
+     first: usize = 0,
+     verified: usize = 0,
+diff --git a/zig/src/families/nemochonk/cuda/cublas.zig b/zig/src/families/nemochonk/cuda/cublas.zig
+index f9a2d143d..146a98e75 100644
+--- a/zig/src/families/nemochonk/cuda/cublas.zig
++++ b/zig/src/families/nemochonk/cuda/cublas.zig
+@@ -128,13 +128,18 @@ pub const Cublas = struct {
+         out_f32: bool,
+         da: kt.DenseArgs,
+     ) bool {
++        return cb.gemmStrided(s, x_ptr, w_ptr, y_ptr, out_f32, da, true, da.K);
++    }
++
++    // Attention uses a single head inside interleaved rows and multiplies P @ V without transposing V.
++    pub fn gemmStrided(cb: *Cublas, s: cuda.Stream, x_ptr: u64, w_ptr: u64, y_ptr: u64, out_f32: bool, da: kt.DenseArgs, transpose: bool, w_stride: u32) bool {
+         const h = cb.pickHandle(s.handle) orelse return false;
+         const alpha: f32 = 1.0;
+         const beta: f32 = 0.0;
+         const out_ty: c_int = if (out_f32) CUDA_R_32F else CUDA_R_16BF;
+         const rc = cb.fn_gemm_ex(
+             h,
+-            CUBLAS_OP_T,
++            if (transpose) CUBLAS_OP_T else CUBLAS_OP_N,
+             CUBLAS_OP_N,
+             @intCast(da.N),
+             @intCast(da.rows),
+@@ -142,7 +147,7 @@ pub const Cublas = struct {
+             &alpha,
+             @ptrFromInt(w_ptr),
+             CUDA_R_16BF,
+-            @intCast(da.K),
++            @intCast(w_stride),
+             @ptrFromInt(x_ptr),
+             CUDA_R_16BF,
+             @intCast(da.x_stride),
+diff --git a/zig/src/families/nemochonk/cuda/forward.zig b/zig/src/families/nemochonk/cuda/forward.zig
+index 6f03053b7..d71d9955c 100644
+--- a/zig/src/families/nemochonk/cuda/forward.zig
++++ b/zig/src/families/nemochonk/cuda/forward.zig
+@@ -15,6 +15,7 @@ const Ref = kernels.Ref;
+ pub const ForwardOpts = struct {
+     logits_rows: u32 = 1,
+     stop_after_block: ?u32 = null,
++    scatter: ?@import("vision.zig").Scatter = null,
+     argmax_only: bool = false,
+     taps: ?taps_mod.TapCtx = null,
+ };
+@@ -36,6 +37,8 @@ pub fn encodeTarget(
+ 
+     try k.embedWide(s, sc.ref("ids"), m.head.tok_emb_lo, m.head.tok_emb_hi, sc.ref("streams"), rows, H, m.head.vocab_half);
+ 
++    if (opts.scatter) |vis| try vis.apply(s, sc.ref("streams").ptr, rows);
++
+     const b0 = &m.blocks[0];
+     const b0_has_sc = (b0.ffn == .moe);
+     const b0_snw: ?Ref = if (b0_has_sc) b0.ffn.moe.shortcut_norm else null;
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index fae16ebfa..6eee1dc50 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -45,7 +45,7 @@ pub const Exl3GroupedArgs = kt.Exl3GroupedArgs;
+ pub const GemvSet = kt.GemvSet;
+ pub const Lbf11GemvSet = kt.Lbf11GemvSet;
+ 
+-fn loadAlignedModule(gpa: std.mem.Allocator, d: *const Driver, raw: []const u8) !Module {
++pub fn loadAlignedModule(gpa: std.mem.Allocator, d: *const Driver, raw: []const u8) !Module {
+     if (@intFromPtr(raw.ptr) % 8 == 0) return Module.load(d, raw);
+     const aligned = try gpa.alignedAlloc(u8, .@"8", raw.len);
+     defer gpa.free(aligned);
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index 78254419c..0b5fcbc8d 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -14,7 +14,7 @@ pub const families: []const api.Family = &.{
+     .{ .model_type = "nemochonk", .formats = &.{ "mxfp4", "mxfp8", "bf16", "exl3" } },
+     .{ .model_type = "nemochonk_text", .formats = &.{ "mxfp4", "mxfp8", "bf16", "exl3" } },
+ };
+-pub const serves: []const []const u8 = &.{ "--context", "--parallel", "--prompt-cache-gib", "--checkpoint-slots", "--no-drafts", "--drafter" };
++pub const serves: []const []const u8 = &.{ "--context", "--parallel", "--prompt-cache-gib", "--checkpoint-slots", "--no-drafts", "--drafter", "--vision" };
+ 
+ pub fn chip(_: A) ?[]const u8 {
+     return null;
+@@ -36,6 +36,103 @@ const Host = struct {
+     cache: ?api.prompt_cache.Store = null,
+     host: ?api.LaneHost = null,
+     started: bool = false,
++    io: std.Io,
++    vis_markers: [3]u32 = .{ 10, 12, 13 },
++    vis_max_size: u32 = 1540,
++    vis_max_tokens: u32 = 4096,
++
++    const vis_patch: u32 = 14;
++    const vis_merge: u32 = 2;
++    const vis_step: u32 = vis_patch * vis_merge;
++    const vis_patch_width: usize = 3 * vis_patch * vis_patch;
++    const clip_mean = [3]f32{ 0.48145466, 0.4578275, 0.40821073 };
++    const clip_std = [3]f32{ 0.26862954, 0.26130258, 0.27577711 };
++
++    fn roundUpStep(n: u32) u32 {
++        return ((n + vis_step - 1) / vis_step) * vis_step;
++    }
++
++    fn pixtralTargetSize(height: u32, width: u32, longest_edge: u32) ![2]u32 {
++        if (longest_edge < vis_step or height == 0 or width == 0) return error.ImageTooSmall;
++        var h: u32 = height;
++        var w: u32 = width;
++        const long = @max(h, w);
++        if (long > longest_edge) {
++            const ratio = @as(f64, @floatFromInt(long)) / @as(f64, @floatFromInt(longest_edge));
++            h = @max(1, @as(u32, @intFromFloat(@floor(@as(f64, @floatFromInt(h)) / ratio))));
++            w = @max(1, @as(u32, @intFromFloat(@floor(@as(f64, @floatFromInt(w)) / ratio))));
++        }
++        return .{ roundUpStep(h), roundUpStep(w) };
++    }
++
++    fn prepareImage(ctx: *anyopaque, a: A, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        const pic = @import("core").picture;
++        const cap = @min(max_tokens, h.vis_max_tokens);
++        if (cap == 0) return error.ImageTokensExceeded;
++        var rgb = try pic.decode(h.io, a, bytes);
++        defer rgb.deinit(a);
++        const limits = pic.effectiveLimits();
++        try limits.fits(rgb.width, rgb.height);
++        if (rgb.pixels.len != rgb.width * rgb.height * 3) return error.Invalid;
++
++        var edge = (h.vis_max_size / vis_step) * vis_step;
++        if (edge < vis_step) return error.ImageTooSmall;
++        var size = try pixtralTargetSize(@intCast(rgb.height), @intCast(rgb.width), edge);
++        var gh = size[0] / vis_patch;
++        var gw = size[1] / vis_patch;
++        var mh = gh / vis_merge;
++        var mw = gw / vis_merge;
++        if (mh * mw > cap) {
++            while (mh * mw > cap and edge > vis_step) {
++                edge -= vis_step;
++                size = try pixtralTargetSize(@intCast(rgb.height), @intCast(rgb.width), edge);
++                gh = size[0] / vis_patch;
++                gw = size[1] / vis_patch;
++                mh = gh / vis_merge;
++                mw = gw / vis_merge;
++            }
++            if (mh * mw > cap) return error.ImageTokensExceeded;
++        }
++        const total_tok = mh * mw;
++        const resized = try pic.resample.resize(a, .torch, .of(rgb.pixels, rgb.width, rgb.height), size[1], size[0]);
++        defer a.free(resized);
++        const lut = pic.normalize.table(.fused, 1.0 / 255.0, clip_mean, clip_std);
++        const pixels = try a.alloc(f32, @as(usize, gh) * gw * vis_patch_width);
++        for (0..gh) |py| for (0..gw) |px| for (0..3) |ch| for (0..vis_patch) |y| for (0..vis_patch) |x| {
++            const v = resized[((py * vis_patch + y) * size[1] + px * vis_patch + x) * 3 + ch];
++            pixels[(py * gw + px) * vis_patch_width + (ch * vis_patch + y) * vis_patch + x] = lut[ch][v];
++        };
++        const pieces = try a.alloc(api.Piece, mh);
++        const brk = try a.dupe(u32, &.{h.vis_markers[1]});
++        const end = try a.dupe(u32, &.{h.vis_markers[2]});
++        for (0..mh) |r| {
++            pieces[r] = .{
++                .pixels = if (r == 0) pixels else &.{},
++                .gh = if (r == 0) gh else 0,
++                .gw = if (r == 0) gw else 0,
++                .tokens = mw,
++                .after = if (r + 1 < mh) brk else end,
++            };
++        }
++        const bhash = pic.identity.ofBytes(0x4d355631, bytes);
++        return .{
++            .pixels = &.{},
++            .gh = gh,
++            .gw = gw,
++            .tokens = total_tok,
++            .hash = pic.identity.withGrid(bhash, .{ gh, gw }),
++            .pieces = pieces,
++        };
++    }
++
++    fn explainImage(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.ImageTooSmall => "NemoChonk vision needs each image side to be at least 1 pixel",
++            error.ImageTokensExceeded => "NemoChonk vision: image exceeds the per-image token budget (--vision-image-tokens)",
++            else => @import("core").picture.decoderProblem(err),
++        };
++    }
+ 
+     fn close(ptr: *anyopaque) void {
+         const h: *Host = @ptrCast(@alignCast(ptr));
+@@ -130,7 +227,6 @@ fn requestedLanes(o: api.Open) u32 {
+ 
+ pub fn refusal(o: api.Open) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "NemoChonk CUDA: only single-GPU (--tp 1 --rank 0) is supported";
+-    if (o.vision != null) return "NemoChonk CUDA: image input is deferred to phase 2 on this text adapter";
+     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off)
+         return "NemoChonk CUDA: learned states and on-disk prompt states are not implemented";
+     if (o.loops != null) return "NemoChonk CUDA: --loops is for a looped model, not this fixed-layer graph";
+@@ -179,7 +275,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     const dev_ord: c_int = @intCast(o.device orelse 0);
+ 
+     const h = try gpa.create(Host);
+-    h.* = .{ .a = gpa };
++    h.* = .{ .a = gpa, .io = io };
+     errdefer Host.close(h);
+ 
+     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+@@ -189,9 +285,14 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     h.stream = try cuda.Stream.init(d, true);
+     h.k = try family.kernels.Kernels.load(gpa, d);
+ 
+-    var sh = try family.shards.Shards.open(gpa, io, o.dir);
++    const load_vis = try api.visionGate(o.vision != null, c.vision != null);
++    var sh = try family.shards.Shards.openWithVision(gpa, io, o.dir, load_vis);
+     defer sh.deinit();
+ 
++    // Account for the resident tower before the EXL3 expert allocator measures free VRAM.
++    var tower = if (load_vis) try @import("vision.zig").Vision.load(gpa, d, h.stream.?, &h.k.?, &sh, c, o.vision.?.image_tokens) else null;
++    errdefer if (tower) |*v| v.deinit();
++
+     h.model = try family.weights.Model.load(gpa, io, d, h.stream.?, &h.k.?, c, &sh, .{
+         .load_mtp = use_mtp,
+         .build_shortlist = use_shortlist and (use_mtp or use_dflash2),
+@@ -210,6 +311,8 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+         use_graphs,
+     );
+     const m = h.be_impl.?;
++    m.vision = tower;
++    tower = null;
+     if (drafter_dir) |ddir| {
+         h.dflash2 = try family.dflash2.Drafter.init(gpa, io, d, h.ctx.?, h.stream.?, &h.k.?, &h.model.?, ddir, .{
+             .use_shortlist = use_shortlist,
+@@ -263,6 +366,26 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     h.host.?.explain = .{ .text = words };
+     h.host.?.health = .{ .ctx = h, .read = Host.healthy };
+ 
++    if (load_vis) {
++        const vis_tokens = o.vision.?.image_tokens;
++        const vc = c.vision.?;
++        const vo = o.vision.?;
++        h.vis_markers = .{ vc.img_token, vc.img_break_token, vc.img_end_token };
++        h.vis_max_size = vc.max_size;
++        h.vis_max_tokens = vis_tokens;
++        h.host.?.info_.vision = .{
++            .ctx = h,
++            .prepare = Host.prepareImage,
++            .image_token = vc.img_token,
++            .markers = &h.vis_markers,
++            .part_type = "image_url",
++            .image_tokens = vis_tokens,
++            .max_images = vo.max_images,
++            .image_share = vo.image_share,
++            .explain = Host.explainImage,
++        };
++    }
++
+     if (cache > 0) {
+         h.cache = api.prompt_cache.Store.init(
+             gpa,
+@@ -291,6 +414,8 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+ 
+ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
++        error.VisionWithoutTower, error.NoVisionTower => "NemoChonk CUDA: no Pixtral tower in checkpoint",
++        error.ImageTokensExceeded => "NemoChonk CUDA: image token budget exceeded",
+         error.NemochonkContextLimit => "NemoChonk CUDA: prompt plus reply exceeds configured --context",
+         error.ContextFull => "NemoChonk CUDA: sequence length exceeds configured --context",
+         error.SnapshotIncompatible => "NemoChonk CUDA: cached prompt state is incompatible with current engine settings",
+diff --git a/zig/src/families/nemochonk/cuda/shards.zig b/zig/src/families/nemochonk/cuda/shards.zig
+index a26b1c3c8..31a8cb1fa 100644
+--- a/zig/src/families/nemochonk/cuda/shards.zig
++++ b/zig/src/families/nemochonk/cuda/shards.zig
+@@ -36,7 +36,7 @@ pub const TensorLoc = struct {
+     offset: u64,
+     bytes: usize,
+     dtype: DType,
+-    shape: [3]u32,
++    shape: [4]u32,
+     rank: u8,
+ 
+     pub fn expect(t: TensorLoc, dtype: DType, shape: []const u32) !void {
+@@ -84,6 +84,10 @@ pub const Shards = struct {
+     tensors: std.StringHashMapUnmanaged(TensorLoc) = .empty,
+ 
+     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Shards {
++        return openWithVision(gpa, io, dir, false);
++    }
++
++    pub fn openWithVision(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, vision: bool) !Shards {
+         var s = Shards{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+         errdefer s.deinit();
+         const a = s.arena.allocator();
+@@ -120,7 +124,7 @@ pub const Shards = struct {
+         var file_of = std.StringHashMapUnmanaged(u32){};
+         var shard_names = std.ArrayList([]const u8).empty;
+         for (map.keys(), map.values()) |name, value| {
+-            if (!isTextTensor(name)) continue;
++            if (!isTextTensor(name) and (!vision or std.mem.startsWith(u8, name, "mm_embeddings."))) continue;
+             const fname = value.string;
+             const gop = try file_of.getOrPut(a, fname);
+             if (!gop.found_existing) {
+@@ -154,10 +158,10 @@ pub const Shards = struct {
+ 
+             const header = try st.parseHeader(a, hdr_buf, @intCast(f.file_size - data_off));
+             for (header.keys(), header.values()) |key, value| {
+-                if (!isTextTensor(key)) continue;
++                if (!isTextTensor(key) and (!vision or std.mem.startsWith(u8, key, "mm_embeddings."))) continue;
+                 const mapped_file = map.get(key) orelse continue;
+                 if (mapped_file != .string or !std.mem.eql(u8, mapped_file.string, shard_names.items[shard_idx])) continue;
+-                if (value.rank > 3) continue;
++                if (value.rank > 4) continue;
+                 const dt: DType = switch (value.dtype) {
+                     .bf16 => .bf16,
+                     .f16 => .f16,
+@@ -172,7 +176,7 @@ pub const Shards = struct {
+                     .offset = data_off + value.begin,
+                     .bytes = value.end - value.begin,
+                     .dtype = dt,
+-                    .shape = .{ 1, 1, 1 },
++                    .shape = .{ 1, 1, 1, 1 },
+                     .rank = value.rank,
+                 };
+                 for (value.shape[0..value.rank], 0..) |dim, i| {
+diff --git a/zig/src/families/nemochonk/cuda/vision.zig b/zig/src/families/nemochonk/cuda/vision.zig
+new file mode 100644
+index 000000000..8bf1bf05e
+--- /dev/null
++++ b/zig/src/families/nemochonk/cuda/vision.zig
+@@ -0,0 +1,208 @@
++// Pixtral ViT for NemoChonk. The tower is shared, but projected rows belong to one lane until release.
++const std = @import("std");
++const cuda = @import("cuda");
++const Image = @import("lanes").stream.Image;
++const config = @import("../config.zig");
++const kernels = @import("kernels.zig");
++const Weights = @import("vision_weights.zig").Weights;
++const Cublas = @import("cublas.zig").Cublas;
++const Buffer = cuda.DeviceBuffer;
++const D: u32 = 2048;
++const I: u32 = 6144;
++const H: u32 = 3072;
++const patch: u32 = 3 * 14 * 14;
++
++fn run(f: cuda.Function, s: cuda.Stream, blocks: u32, values: anytype) !void {
++    var args = cuda.Args{};
++    inline for (values) |value| args.add(value);
++    try cuda.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &args);
++}
++
++pub const Scatter = struct {
++    func: cuda.Function,
++    images: []const Image,
++    emb: u64,
++    start: u32,
++
++    pub fn apply(self: Scatter, s: cuda.Stream, streams: u64, rows: u32) !void {
++        var offset: u32 = 0;
++        for (self.images) |im| {
++            const first = @max(im.at, self.start);
++            const end = @min(im.at + im.tokens, self.start + rows);
++            if (end > first) {
++                const src = self.emb + @as(u64, offset + (first - im.at)) * H * 2;
++                const dst = streams + @as(u64, first - self.start) * 3 * H * 2;
++                try run(self.func, s, end - first, .{ src, dst });
++            }
++            offset += im.tokens;
++        }
++    }
++};
++
++// Only the first row of each image carries the patch data. Row delimiters stay in the text stream.
++fn validate(images: []const Image, prompt_len: usize, budget: u32) !u32 {
++    var total: u32 = 0;
++    var left: u32 = 0;
++    var last: usize = 0;
++    for (images) |im| {
++        if (im.at < last or im.at > prompt_len or im.tokens == 0 or im.tokens > prompt_len - im.at) return error.BadImageSpan;
++        last = @as(usize, im.at) + im.tokens;
++        if (im.pixels.len != 0) {
++            if (left != 0 or im.gh < 2 or im.gw < 2 or im.gh > 110 or im.gw > 110 or (im.gh | im.gw) & 1 != 0) return error.BadImagePatches;
++            if (im.pixels.len != @as(usize, im.gh) * im.gw * patch) return error.BadImagePatches;
++            left = im.gh * im.gw / 4;
++            if (left > budget - total) return error.ImageTokensExceeded;
++            total += left;
++        }
++        if (im.tokens > left) return error.BadImageSpan;
++        left -= im.tokens;
++    }
++    if (left != 0) return error.BadImageSpan;
++    return total;
++}
++
++pub const Vision = struct {
++    a: std.mem.Allocator,
++    s: cuda.Stream,
++    module: cuda.Module,
++    cb: *Cublas,
++    weights: Weights,
++    budget: u32,
++    theta: f32,
++    eps: f32,
++    norm: cuda.Function,
++    rope: cuda.Function,
++    softmax: cuda.Function,
++    add: cuda.Function,
++    swiglu: cuda.Function,
++    merge: cuda.Function,
++    gelu: cuda.Function,
++    scatter: cuda.Function,
++
++    pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, k: *const kernels.Kernels, sh: *const @import("shards.zig").Shards, c: config.Config, budget: u32) !Vision {
++        const vc = c.vision orelse return error.NoVisionTower;
++        if (vc.hidden != D or vc.intermediate != I or vc.layers != 30 or vc.heads != 16 or vc.head_dim != 128 or
++            vc.merge != 2 or vc.patch != 14 or vc.max_size > 1540 or c.hidden != H or c.num_residuals != 3)
++            return error.UnsupportedPixtralGeometry;
++        var m = try kernels.loadAlignedModule(a, d, @embedFile("nemochonk_fatbin_vision"));
++        errdefer m.unload();
++        return .{
++            .a = a,
++            .s = s,
++            .module = m,
++            .cb = k.cublas orelse return error.PixtralRequiresCublas,
++            .budget = budget,
++            .theta = vc.rope_theta,
++            .eps = c.norm_eps,
++            .norm = try m.function("nc_vis_norm"),
++            .rope = try m.function("nc_vis_rope"),
++            .softmax = try m.function("nc_vis_softmax"),
++            .add = try m.function("nc_vis_add"),
++            .swiglu = try m.function("nc_vis_swiglu"),
++            .merge = try m.function("nc_vis_merge"),
++            .gelu = try m.function("nc_vis_gelu"),
++            .scatter = try m.function("nc_vis_scatter"),
++            .weights = try Weights.load(a, d, s, k, sh, vc.pre_proj_norm),
++        };
++    }
++
++    pub fn deinit(v: *Vision) void {
++        v.weights.deinit(v.a);
++        v.module.unload();
++    }
++
++    pub fn encode(v: *const Vision, images: []const Image, prompt_len: usize) !Buffer {
++        const total = try validate(images, prompt_len, v.budget);
++        var out = try Buffer.alloc(v.module.d, @as(usize, total) * H * 2);
++        errdefer out.free();
++        var cursor: u64 = out.ptr;
++        for (images) |im| {
++            if (im.pixels.len == 0) continue;
++            try v.image(im, cursor);
++            cursor += @as(u64, im.gh) * im.gw / 4 * H * 2;
++        }
++        return out;
++    }
++
++    fn linear(v: *const Vision, x: u64, w: u64, y: u64, rows: u32, input: u32, output: u32) !void {
++        if (!v.cb.gemmBf16(v.s, x, w, y, false, .{ .K = input, .N = output, .rows = rows, .x_stride = input, .y_stride = output }))
++            return error.PixtralGemm;
++    }
++
++    fn image(v: *const Vision, im: Image, dst: u64) !void {
++        const n: u32 = @as(u32, im.gh) * im.gw;
++        const tokens: u32 = n / 4;
++        const s = v.s;
++        const w = &v.weights;
++        const stride: u64 = @as(u64, n) * D * 2;
++        // Reuse six D-wide buffers for Q/K/V + attention and for the two 3D-wide FFN projections.
++        const chunk: u32 = @min(n, 1024);
++        const scores_bytes: u64 = @as(u64, 4) * chunk * n;
++        const prob_bytes: u64 = @as(u64, 2) * chunk * n;
++        var tmp = try Buffer.alloc(v.module.d, 8 * stride + scores_bytes + prob_bytes);
++        defer tmp.free();
++        errdefer s.synchronize() catch {};
++        const x = tmp.ptr;
++        const norm = x + stride;
++        const q = norm + stride;
++        const key = q + stride;
++        const val = key + stride;
++        const attn = val + stride;
++        const scores = x + stride * 8;
++        const prob = scores + scores_bytes;
++        const pixels = try v.a.alloc(u16, im.pixels.len);
++        defer v.a.free(pixels);
++        for (im.pixels, pixels) |f, *p| {
++            const bits: u32 = @bitCast(f);
++            p.* = @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
++        }
++        try tmp.upload(0, std.mem.sliceAsBytes(pixels));
++        try v.linear(x, w.patch, norm, n, patch, D);
++        try run(v.norm, s, n, .{ norm, w.ln_pre, x, v.eps });
++        for (&w.layers) |*layer| {
++            try run(v.norm, s, n, .{ x, layer.attn_norm, norm, v.eps });
++            try v.linear(norm, layer.q, q, n, D, D);
++            try v.linear(norm, layer.k, key, n, D, D);
++            try v.linear(norm, layer.v, val, n, D, D);
++            try run(v.rope, s, n, .{ q, key, im.gw, v.theta });
++            // Tile the query axis only. Every row attends to every patch without an N x N x heads allocation.
++            for (0..16) |head| {
++                const off: u64 = @as(u64, @intCast(head)) * 128 * 2;
++                var start: u32 = 0;
++                while (start < n) : (start += chunk) {
++                    const rows = @min(chunk, n - start);
++                    const row: u64 = off + @as(u64, start) * D * 2;
++                    if (!v.cb.gemmStrided(s, q + row, key + off, scores, true, .{ .K = 128, .N = n, .rows = rows, .x_stride = D, .y_stride = n }, true, D)) return error.PixtralGemm;
++                    try run(v.softmax, s, rows, .{ scores, prob, n });
++                    if (!v.cb.gemmStrided(s, prob, val + off, attn + row, false, .{ .K = n, .N = 128, .rows = rows, .x_stride = n, .y_stride = D }, false, D)) return error.PixtralGemm;
++                }
++            }
++            try v.linear(attn, layer.o, norm, n, D, D);
++            try run(v.add, s, n * D / 256, .{ x, norm });
++            try run(v.norm, s, n, .{ x, layer.ffn_norm, norm, v.eps });
++            try v.linear(norm, layer.gate, q, n, D, I);
++            try v.linear(norm, layer.up, attn, n, D, I);
++            try run(v.swiglu, s, n * I / 256, .{ q, attn });
++            try v.linear(q, layer.down, norm, n, I, D);
++            try run(v.add, s, n * D / 256, .{ x, norm });
++        }
++        if (w.pre_proj) |pre| try run(v.norm, s, n, .{ x, pre, norm, v.eps });
++        try run(v.merge, s, tokens, .{ if (w.pre_proj != null) norm else x, q, im.gw });
++        try v.linear(q, w.merger, x, tokens, D * 4, D);
++        try v.linear(x, w.w_in, norm, tokens, D, H);
++        try run(v.gelu, s, tokens * H / 256, .{norm});
++        try v.linear(norm, w.w_out, dst, tokens, H, H);
++        try s.synchronize();
++    }
++};
++
++test "Pixtral image row spans exclude separators and must cover each 2x2 group" {
++    const pixels: [4 * 6 * patch]f32 = @splat(0);
++    const images = [_]Image{
++        .{ .at = 1, .tokens = 3, .gh = 4, .gw = 6, .pixels = &pixels },
++        .{ .at = 5, .tokens = 3, .gh = 0, .gw = 0, .pixels = &.{} },
++    };
++    try std.testing.expectEqual(6, try validate(&images, 9, 6));
++    try std.testing.expectError(error.ImageTokensExceeded, validate(&images, 9, 5));
++    try std.testing.expectError(error.BadImageSpan, validate(images[0..1], 9, 6));
++}
+diff --git a/zig/src/families/nemochonk/cuda/vision_weights.zig b/zig/src/families/nemochonk/cuda/vision_weights.zig
+new file mode 100644
+index 000000000..5edc1b291
+--- /dev/null
++++ b/zig/src/families/nemochonk/cuda/vision_weights.zig
+@@ -0,0 +1,140 @@
++// Device-resident BF16 Pixtral matrices, with a bounded load-time EXL3 staging buffer.
++const std = @import("std");
++const cuda = @import("cuda");
++const shards = @import("shards.zig");
++const Kernels = @import("kernels.zig").Kernels;
++const Buffer = cuda.DeviceBuffer;
++const D = 2048;
++const I = 6144;
++const H = 3072;
++
++const Layer = struct {
++    attn_norm: u64,
++    q: u64,
++    k: u64,
++    v: u64,
++    o: u64,
++    ffn_norm: u64,
++    gate: u64,
++    up: u64,
++    down: u64,
++};
++
++pub const Weights = struct {
++    owned: std.ArrayList(Buffer) = .empty,
++    patch: u64 = undefined,
++    ln_pre: u64 = undefined,
++    layers: [30]Layer = undefined,
++    pre_proj: ?u64 = null,
++    merger: u64 = undefined,
++    w_in: u64 = undefined,
++    w_out: u64 = undefined,
++
++    pub fn deinit(w: *Weights, a: std.mem.Allocator) void {
++        for (w.owned.items) |*b| b.free();
++        w.owned.deinit(a);
++    }
++
++    pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, k: *const Kernels, sh: *const shards.Shards, pre_norm: bool) !Weights {
++        var w = Weights{};
++        errdefer w.deinit(a);
++        const size = D * D * 4 * 2;
++        var stage = try Buffer.alloc(d, size);
++        defer stage.free();
++        const host = try a.alloc(u8, size);
++        defer a.free(host);
++        var l = Loader{ .a = a, .w = &w, .s = s, .k = k, .sh = sh, .stage = stage, .host = host };
++        const native = sh.tensors.contains("vision_encoder.patch_conv.weight");
++        const tower = if (native) "vision_encoder" else if (sh.tensors.contains("model.vision_tower.patch_conv.weight")) "model.vision_tower" else "vision_tower";
++        w.patch = try l.get(tower, "patch_conv", &.{ D, 3, 14, 14 });
++        w.ln_pre = try l.get(tower, "ln_pre", &.{D});
++        for (&w.layers, 0..) |*layer, i| {
++            var name: [112]u8 = undefined;
++            const p = try std.fmt.bufPrint(&name, "{s}{s}.layers.{d}", .{ tower, if (native) ".transformer" else "", i });
++            layer.* = .{
++                .attn_norm = try l.get(p, "attention_norm", &.{D}),
++                .q = try l.get(p, if (native) "attention.wq" else "attention.q_proj", &.{ D, D }),
++                .k = try l.get(p, if (native) "attention.wk" else "attention.k_proj", &.{ D, D }),
++                .v = try l.get(p, if (native) "attention.wv" else "attention.v_proj", &.{ D, D }),
++                .o = try l.get(p, if (native) "attention.wo" else "attention.o_proj", &.{ D, D }),
++                .ffn_norm = try l.get(p, "ffn_norm", &.{D}),
++                .gate = try l.get(p, "feed_forward.w1", &.{ I, D }),
++                .up = try l.get(p, "feed_forward.w3", &.{ I, D }),
++                .down = try l.get(p, "feed_forward.w2", &.{ D, I }),
++            };
++        }
++        const proj = if (sh.tensors.contains("model.multi_modal_projector.patch_merger.weight") or sh.tensors.contains("model.multi_modal_projector.patch_merger.trellis"))
++            "model.multi_modal_projector"
++        else if (sh.tensors.contains("multi_modal_projector.patch_merger.weight") or sh.tensors.contains("multi_modal_projector.patch_merger.trellis"))
++            "multi_modal_projector"
++        else
++            "";
++        if (pre_norm) w.pre_proj = try l.get(proj, "pre_mm_projector_norm", &.{D});
++        w.merger = try l.get(proj, if (proj.len == 0) "patch_merger.merging_layer" else "patch_merger", &.{ D, D * 4 });
++        const adapter = if (sh.tensors.contains("vision_language_adapter.w_in.weight") or sh.tensors.contains("vision_language_adapter.w_in.trellis")) "vision_language_adapter" else proj;
++        w.w_in = try l.get(adapter, "w_in", &.{ H, D });
++        w.w_out = try l.get(adapter, "w_out", &.{ H, H });
++        std.log.info("Pixtral loaded 30 layers, {d} EXL3 mul1 matrices, {d} total tensors", .{ l.packed_count, w.owned.items.len });
++        return w;
++    }
++};
++
++const Loader = struct {
++    a: std.mem.Allocator,
++    w: *Weights,
++    s: cuda.Stream,
++    k: *const Kernels,
++    sh: *const shards.Shards,
++    stage: Buffer,
++    host: []u8,
++    packed_count: u32 = 0,
++
++    fn copy(l: *Loader, loc: shards.TensorLoc, buf: Buffer, offset: usize) !void {
++        const bytes = l.host[0..loc.bytes];
++        try l.sh.readRange(loc.shard, loc.offset, bytes);
++        try buf.upload(offset, bytes);
++    }
++
++    fn get(l: *Loader, prefix: []const u8, suffix: []const u8, shape: []const u32) !u64 {
++        var buf: [192]u8 = undefined;
++        var key: [208]u8 = undefined;
++        const base = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, if (prefix.len > 0) "." else "", suffix });
++        errdefer std.log.err("Pixtral: cannot load {s}", .{base});
++        var count: u32 = 1;
++        for (shape) |dim| count *= dim;
++        try l.w.owned.ensureUnusedCapacity(l.a, 1);
++        const out = try Buffer.alloc(l.stage.d, count * 2);
++        l.w.owned.appendAssumeCapacity(out);
++        if (l.sh.tensors.get(try std.fmt.bufPrint(&key, "{s}.weight", .{base}))) |raw| {
++            if (raw.dtype != .bf16 and raw.dtype != .f16) return error.TensorShape;
++            try raw.expect(raw.dtype, shape);
++            if (raw.dtype == .bf16) {
++                try l.copy(raw, out, 0);
++            } else {
++                try l.copy(raw, l.stage, 0);
++                try l.k.f16ToBf16(l.s, .{ .ptr = l.stage.ptr }, .{ .ptr = out.ptr }, count);
++                try l.s.synchronize();
++            }
++            return out.ptr;
++        }
++        if (shape.len != 2) return error.MissingVisionWeight;
++        const n = shape[0];
++        const input = shape[1];
++        const marker = try l.sh.get(try std.fmt.bufPrint(&key, "{s}.mul1", .{base}), .i32, &.{});
++        var code: [4]u8 = undefined;
++        try l.sh.readRangeSingle(marker.shard, marker.offset, &code);
++        if (std.mem.readInt(u32, &code, .little) != 0x83dcd12d) return error.UnsupportedVisionCodebook;
++        const tr = try l.sh.get(try std.fmt.bufPrint(&key, "{s}.trellis", .{base}), .i16, &.{ input / 16, n / 16, 96 });
++        const su = try l.sh.get(try std.fmt.bufPrint(&key, "{s}.suh", .{base}), .f16, &.{input});
++        const sv = try l.sh.get(try std.fmt.bufPrint(&key, "{s}.svh", .{base}), .f16, &.{n});
++        try l.copy(tr, l.stage, 0);
++        try l.copy(su, l.stage, tr.bytes);
++        try l.copy(sv, l.stage, tr.bytes + su.bytes);
++        const p = l.stage.ptr;
++        // Six bits per entry, 96 int16 words per 16x16 tile. The decoder takes twice the bit width.
++        try l.k.exl3DequantLinearBf16(l.s, .{ .ptr = p }, .{ .ptr = p + tr.bytes }, .{ .ptr = p + tr.bytes + su.bytes }, .{ .ptr = out.ptr }, input, n, n, 0, 12);
++        try l.s.synchronize();
++        l.packed_count += 1;
++        return out.ptr;
++    }
++};
+diff --git a/zig/src/families/nemochonk/cuda/weights.zig b/zig/src/families/nemochonk/cuda/weights.zig
+index 4599b121d..93fb1a2b5 100644
+--- a/zig/src/families/nemochonk/cuda/weights.zig
++++ b/zig/src/families/nemochonk/cuda/weights.zig
+@@ -907,7 +907,7 @@ pub const Model = struct {
+                             conv_q_loc = fused_conv;
+                             conv_q_loc.bytes = qb;
+                             conv_q_loc.rank = 2;
+-                            conv_q_loc.shape = .{ qd, c.gdp_conv, 1 };
++                            conv_q_loc.shape = .{ qd, c.gdp_conv, 1, 1 };
+                             conv_k_loc = conv_q_loc;
+                             conv_k_loc.offset += qb;
+                             conv_k_loc.bytes = kb;
+diff --git a/zig/src/families/nemochonk/cuda_root.zig b/zig/src/families/nemochonk/cuda_root.zig
+index d207c77ec..17eedbaa1 100644
+--- a/zig/src/families/nemochonk/cuda_root.zig
++++ b/zig/src/families/nemochonk/cuda_root.zig
+@@ -24,6 +24,7 @@ pub const backend = @import("cuda/backend.zig");
+ 
+ test {
+     _ = config;
++    _ = @import("cuda/vision.zig");
+     _ = taps;
+     _ = dflash2_config;
+     _ = @import("cuda/backend_helpers.zig");
+diff --git a/zig/src/server/nemochonk_text.zig b/zig/src/server/nemochonk_text.zig
+index b7090f1de..312740398 100644
+--- a/zig/src/server/nemochonk_text.zig
++++ b/zig/src/server/nemochonk_text.zig
+@@ -16,10 +16,14 @@ const Segment = struct {
+ pub fn present(io: std.Io, dir: []const u8) bool {
+     var buf: [4096]u8 = undefined;
+     const p_params = std.fmt.bufPrint(&buf, "{s}/params.json", .{dir}) catch return false;
+-    const raw = std.Io.Dir.cwd().readFileAlloc(io, p_params, std.heap.page_allocator, .limited(2 * 1024 * 1024)) catch return false;
++    const raw = std.Io.Dir.cwd().readFileAlloc(io, p_params, std.heap.page_allocator, .limited(2 * 1024 * 1024)) catch |err| blk: {
++        if (err != error.FileNotFound) return false;
++        const config = std.fmt.bufPrint(&buf, "{s}/config.json", .{dir}) catch return false;
++        break :blk std.Io.Dir.cwd().readFileAlloc(io, config, std.heap.page_allocator, .limited(2 * 1024 * 1024)) catch return false;
++    };
+     defer std.heap.page_allocator.free(raw);
+     if (std.mem.indexOf(u8, raw, "\"hybrid_layer_pattern\"") == null) return false;
+-    if (std.mem.indexOf(u8, raw, "\"gdp\"") == null) return false;
++    if (std.mem.indexOf(u8, raw, "\"gdp\"") == null and std.mem.indexOf(u8, raw, "\"nemochonk\"") == null) return false;
+     const p_tek = std.fmt.bufPrint(&buf, "{s}/tekken.json", .{dir}) catch return false;
+     std.Io.Dir.cwd().access(io, p_tek, .{}) catch return false;
+     return true;

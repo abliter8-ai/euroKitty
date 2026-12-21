@@ -83,8 +83,11 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "pack_exl3.py" in res["post_steps"][0]
     elif engine == "tensorfold":
         assert "tensorfold-nemochonk-lora.patch" in res["engine_steps"][0]
+        assert "tensorfold-nemochonk-cuda-vision.patch" in res["engine_steps"][0]
         assert "build_tensorfold_ablit_view" in res["post_steps"][0]
-        assert "--mtp-depth 2" in flat
+        assert "TF_NEMOCHONK_MTP=1" in flat
+        assert "--mtp-depth" not in flat
+        assert "--vision" in flat
     elif engine == "faf":
         conf = next(iter(res["config_files"].values()))
         assert "vision = on" in conf
@@ -145,6 +148,48 @@ def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
     cat = load_catalog()
     with pytest.raises(ValueError, match="2.18bpw"):
         ENGINE_BUILDERS["strata"](hw=_hw_for_engine("strata"), catalog=cat, prefix=tmp_path, quant="3.16bpw")
+
+
+@pytest.mark.parametrize("vision", [False, True])
+@pytest.mark.parametrize("ablate", [False, True])
+def test_tensorfold_vision_and_lora_patch_matrix(tmp_path: Path, vision: bool, ablate: bool) -> None:
+    cat = load_catalog()
+    plan = ENGINE_BUILDERS["tensorfold"](
+        hw=_hw_for_engine("tensorfold"),
+        catalog=cat,
+        prefix=tmp_path,
+        vision=vision,
+        ablate=ablate,
+    )
+    build_script = plan.engine_install_cmds[0].cmd[-1]
+    exl3 = "tensorfold_nemochonk_exl3.patch"
+    vision_patch = "tensorfold-nemochonk-cuda-vision.patch"
+    lora = "tensorfold-nemochonk-lora.patch"
+    assert (vision_patch in build_script) is vision
+    assert (lora in build_script) is ablate
+    expected = [exl3] + ([vision_patch] if vision else []) + ([lora] if ablate else [])
+    positions = [build_script.index(patch) for patch in expected]
+    assert positions == sorted(positions)
+    assert ("--vision" in plan.serve.args) is vision
+    assert plan.serve.vision_enabled is vision
+    assert plan.serve.env["TF_NEMOCHONK_MTP"] == "1"
+
+
+def test_tensorfold_low_vram_vision_headroom(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_16g = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+    )
+    vis_plan = ENGINE_BUILDERS["tensorfold"](hw=hw_16g, catalog=cat, prefix=tmp_path, vision=True)
+    text_plan = ENGINE_BUILDERS["tensorfold"](hw=hw_16g, catalog=cat, prefix=tmp_path, vision=False)
+    assert vis_plan.serve.env["TF_NEMOCHONK_VRAM_RESERVE_MIB"] == "3584"
+    assert vis_plan.serve.env["TF_NEMOCHONK_VRAM_CAP_GIB"] == "10"
+    assert "TF_NEMOCHONK_VRAM_RESERVE_MIB" not in text_plan.serve.env
+    assert text_plan.serve.env["TF_NEMOCHONK_VRAM_CAP_GIB"] == "13"
 
 
 def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:

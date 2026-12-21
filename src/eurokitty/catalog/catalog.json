@@ -10,6 +10,10 @@
       "sha256": "293892b1a7dfa344befaf160074ef33a99f6e525e08203dc413ec33f7dbd1b8a",
       "bytes": 9368
     },
+    "patches/tensorfold/tensorfold-nemochonk-cuda-vision.patch": {
+      "sha256": "bd60d235834b9ec7fcc8d374d917f6574fc52f693b04224c1401157f58b3c2ff",
+      "bytes": 47790
+    },
     "patches/strata/strata-nemochonk-exl3.patch": {
       "sha256": "b2007b9b68f203dafba1f1d7fe7dbc177bf271fac23e8521d9408331ddd61069",
       "bytes": 77493
@@ -96,10 +100,10 @@
       "pinned_commit": "324472fbd5eb5c140493b6a5072267a04631f783",
       "supported_quants": ["2.18bpw", "3.02bpw", "3.16bpw"],
       "default_quant": "3.16bpw",
-      "supports_vision": false,
+      "supports_vision": true,
       "supports_ablation": true,
       "ablation_mode": "peft-lora",
-      "summary": "CUDA mixed-width EXL3 engine for 48-96 GB workstations and UVA spillover with s125 or DFlash2"
+      "summary": "CUDA mixed-width EXL3 engine for 48-96 GB workstations with optional Pixtral vision, UVA spillover, and s125 or DFlash2"
     },
     "llamacpp": {
       "phase": 1,
