@@ -75,7 +75,7 @@ def test_strix_halo_recommendations() -> None:
     assert p2 == []
 
 
-def test_strix_halo_64gb_prefers_gufo() -> None:
+def test_strix_halo_64gb_prefers_faf_and_crucible() -> None:
     hw = HardwareProfile(
         os_name="Linux",
         arch="x86_64",
@@ -85,14 +85,15 @@ def test_strix_halo_64gb_prefers_gufo() -> None:
     )
     assert hw.hardware_class == "strix_halo"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["gufo", "faf", "crucible", "llamacpp"]
-    assert recs[0].quant == "3.16bpw"
-    assert recs[0].drafter_default == "s125"
-    assert recs[1].engine == "faf"
-    assert "low-memory=adapt" in recs[1].notes
-    assert recs[2].engine == "crucible"
-    assert recs[2].vision_default is False
-    assert "--no-vision" in recs[2].notes
+    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "llamacpp"]
+    assert recs[0].quant == "speedy_ht4"
+    assert "low-memory=adapt" in recs[0].notes
+    assert recs[1].engine == "crucible"
+    assert recs[1].vision_default is False
+    assert "--no-vision" in recs[1].notes
+    assert recs[2].engine == "gufo"
+    assert recs[2].quant == "3.16bpw"
+    assert recs[2].drafter_default == "s125"
     assert p2 == []
 
 

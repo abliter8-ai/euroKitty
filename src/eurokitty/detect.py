@@ -278,14 +278,24 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
     recs: list[Recommendation] = []
     p2: list[Phase2Notice] = []
 
-    if cls == "strix_halo" and hw.ram_gib >= 96.0:
+    if cls == "strix_halo" and hw.ram_gib >= 56.0:
+        is_64g = hw.ram_gib < 96.0
         recs.append(
             Recommendation(
                 rank=1,
                 engine="faf",
                 quant="speedy_ht4",
                 drafter_default="mtp-d2",
-                reason="Strix Halo gfx1151 UMA detected: upstream faf 2.1.0+ ships native packages/containers with vision.faf and ~75-81 tok/s.",
+                notes=(
+                    "64 GB UMA uses low-memory=adapt + NVMe prompt-cache spill (50.3 GiB text / 53.5 GiB + vision.faf); 96-128 GB adds ~47 GiB in-RAM prompt cache."
+                    if is_64g
+                    else ""
+                ),
+                reason=(
+                    "Max solo Strix Halo performance: faf 2.1.0+ fits 64 GB UMA cleanly via low-memory=adapt + NVMe prompt cache (~75-81 tok/s, vision.faf)."
+                    if is_64g
+                    else "Max solo Strix Halo performance: upstream faf 2.1.0+ ships native packages/containers with vision.faf and ~75-81 tok/s."
+                ),
             )
         )
         recs.append(
@@ -293,8 +303,18 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 rank=2,
                 engine="crucible",
                 quant="c4",
+                vision_default=not is_64g,
                 drafter_default="c4-mtp-d5-s125",
-                reason="Crucible unlocks 83-89 tok/s on Strix Halo with BF16 vision, s125 depth-5 MTP, and per-request --ablate support.",
+                notes=(
+                    "64 GB UMA defaults to --no-vision (56.6 GiB) + SSD KV spill; pass --vision on 96-128 GB UMA (60.2 GiB + 68.9 GiB free)."
+                    if is_64g
+                    else ""
+                ),
+                reason=(
+                    "Max solo Strix Halo performance: Crucible C4 (83-89 tok/s) runs cleanly on 64 GB UMA text-only (--no-vision, 56.6 GiB) with SSD KV spill and per-request --ablate."
+                    if is_64g
+                    else "Crucible unlocks 83-89 tok/s on Strix Halo with BF16 vision, s125 depth-5 MTP, and per-request --ablate support."
+                ),
             )
         )
         recs.append(
@@ -304,10 +324,8 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 quant="3.16bpw",
                 drafter_default="s125",
                 reason=(
-                    "Co-residency on 128 GB Strix Halo: Gufo nemochonk_exl3 saves 11-34 GiB of unified memory "
-                    "(39.7-49.2 GiB vs 60.6-70.5 GiB) so NemoChonk 95B stays resident alongside a coder, "
-                    "embedding/reranker, TTS, or image model at 46-58 tok/s solo (385-458 tok/s C=8) with "
-                    "built-in Pixtral vision and 2.3 MB --lora abliteration."
+                    "Optional if you prefer Gufo, already run it for other models, or want 15-24 GiB RAM headroom with built-in Pixtral vision on 64 GB / "
+                    "11-34 GiB co-residency savings on 128 GB (39.7-49.2 GiB, 46-58 tok/s solo, 385-458 tok/s C=8, 2.3 MB --lora)."
                 ),
             )
         )
@@ -320,7 +338,6 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
             )
         )
     elif cls in ("strix_halo", "ryzen_ai_apu"):
-        gufo_quant = "2.18bpw" if hw.ram_gib < 56.0 else "3.16bpw"
         if cls == "ryzen_ai_apu":
             gufo_reason = (
                 "AMD Strix Point (gfx1150 Radeon 890M): Gufo nemochonk_exl3 v0.1.2 packs weights into 64 MiB GTT "
@@ -328,66 +345,28 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 "stock 28.7 GiB GTT pool (proven proof of concept at 205-214 tok/s prefill and 6.3-11.8 tok/s MTP code)."
             )
         else:
-            if hw.ram_gib < 56.0:
-                gufo_reason = (
-                    "32 GB Strix Halo unified memory cannot hold 50.3-56.6 GiB native 4-bit 95B packs without swap; "
-                    "Gufo nemochonk_exl3 at 2.18bpw (26.5 GiB) keeps the full 95B model, built-in 6 bpw Pixtral "
-                    "vision, and s125 MTP 100% RAM-resident at 46-58 tok/s with optional 2.3 MB --lora abliteration."
-                )
-            else:
-                gufo_reason = (
-                    "64 GB Strix Halo (39.7-49.2 GiB at 3.16bpw) leaves 15-24 GiB RAM headroom for full 6 bpw Pixtral "
-                    "vision and in-RAM KV without SSD spill (46-58 tok/s solo, 385-458 tok/s C=8); native faf and "
-                    "Crucible also run on 64 GB with tighter KV headroom."
-                )
+            gufo_reason = (
+                "32 GB Strix Halo unified memory cannot hold 50.3-56.6 GiB native 4-bit 95B packs without swap; "
+                "Gufo nemochonk_exl3 at 2.18bpw (26.5 GiB) keeps the full 95B model, built-in 6 bpw Pixtral "
+                "vision, and s125 MTP 100% RAM-resident at 46-58 tok/s with optional 2.3 MB --lora abliteration."
+            )
         recs.append(
             Recommendation(
                 rank=1,
                 engine="gufo",
-                quant=gufo_quant,
+                quant="2.18bpw",
                 drafter_default="s125",
                 reason=gufo_reason,
             )
         )
-        if cls == "strix_halo" and hw.ram_gib >= 56.0:
-            recs.append(
-                Recommendation(
-                    rank=2,
-                    engine="faf",
-                    quant="speedy_ht4",
-                    drafter_default="mtp-d2",
-                    notes="64 GB UMA uses low-memory=adapt + NVMe prompt-cache spill (50.3 GiB text / 53.5 GiB + vision.faf); 96-128 GB adds ~47 GiB in-RAM prompt cache.",
-                    reason="Native Strix Halo engine (~75-81 tok/s) fits 64 GB UMA cleanly via low-memory=adapt and disk-backed NVMe prompt cache.",
-                )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
             )
-            recs.append(
-                Recommendation(
-                    rank=3,
-                    engine="crucible",
-                    quant="c4",
-                    vision_default=False,
-                    drafter_default="c4-mtp-d5-s125",
-                    notes="64 GB UMA defaults to --no-vision (56.6 GiB) + SSD KV spill; pass --vision on 96-128 GB UMA (60.2 GiB + 68.9 GiB free).",
-                    reason="Native Strix Halo Crucible C4 (83-89 tok/s) fits 64 GB UMA text-only (--no-vision, 56.6 GiB) with SSD KV spill and per-request --ablate.",
-                )
-            )
-            recs.append(
-                Recommendation(
-                    rank=4,
-                    engine="llamacpp",
-                    quant="mix-d200",
-                    reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
-                )
-            )
-        else:
-            recs.append(
-                Recommendation(
-                    rank=2,
-                    engine="llamacpp",
-                    quant="mix-d200",
-                    reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
-                )
-            )
+        )
     elif cls == "dgx_spark":
         is_windows = hw.os_name == "Windows"
         win_note = (
