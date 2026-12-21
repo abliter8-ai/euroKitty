@@ -119,10 +119,38 @@ def test_dgx_spark_recommendations() -> None:
     )
     assert hw.hardware_class == "dgx_spark"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["basalt", "tensorfold", "llamacpp"]
+    assert [r.engine for r in recs] == ["hyperflare", "basalt", "tensorfold", "llamacpp"]
     assert recs[0].quant == "3.16bpw"
-    assert [n.engine for n in p2] == ["hyperflare"]
-    assert "TP=1" in p2[0].reason and "TP=2" in p2[0].reason
+    assert recs[0].drafter_default == "s125"
+    assert "251.6" in recs[0].reason
+    assert p2 == []
+
+    hw_64 = HardwareProfile(
+        os_name="Linux",
+        arch="aarch64",
+        ram_gib=61.8,
+        free_disk_gib=500.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=63283, compute_cap="12.1")],
+    )
+    recs_64, p2_64 = recommend(hw_64)
+    assert [r.engine for r in recs_64] == ["hyperflare", "basalt", "tensorfold", "llamacpp"]
+    assert recs_64[0].quant == "3.16bpw"
+    assert recs_64[0].vision_default is True
+    assert p2_64 == []
+
+    hw_32 = HardwareProfile(
+        os_name="Linux",
+        arch="aarch64",
+        ram_gib=31.2,
+        free_disk_gib=250.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=31948, compute_cap="12.1")],
+    )
+    recs_32, p2_32 = recommend(hw_32)
+    assert [r.engine for r in recs_32] == ["hyperflare", "basalt", "llamacpp"]
+    assert recs_32[0].quant == "2.18bpw"
+    assert recs_32[0].vision_default is False
+    assert "23.8 GiB" in recs_32[0].reason
+    assert p2_32 == []
 
 
 def test_blackwell_5070ti_16gb_recommendations() -> None:
@@ -137,6 +165,22 @@ def test_blackwell_5070ti_16gb_recommendations() -> None:
     recs, _ = recommend(hw)
     assert recs[0].engine == "basalt"
     assert recs[0].quant == "2.18bpw"
+
+    hw_dual = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[
+            NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0"),
+            NvidiaGpu(name="NVIDIA GeForce RTX 5060 Ti", vram_mib=16311, compute_cap="12.0"),
+        ],
+    )
+    assert hw_dual.hardware_class == "blackwell_dgpu"
+    recs_dual, p2_dual = recommend(hw_dual)
+    assert [r.engine for r in recs_dual[:2]] == ["basalt", "hyperflare"]
+    assert recs_dual[1].quant == "2.18bpw"
+    assert p2_dual == []
 
 
 def test_rtx_3090_recommendations() -> None:
@@ -163,10 +207,11 @@ def test_workstation_96gb_recommendations() -> None:
     )
     assert hw.hardware_class == "nvidia_workstation"
     recs, p2 = recommend(hw)
-    assert recs[0].engine == "tensorfold"
+    assert [r.engine for r in recs[:3]] == ["tensorfold", "hyperflare", "basalt"]
     assert recs[0].quant == "3.16bpw"
     assert recs[0].drafter_default == "dflash2-exl3-8bpw"
-    assert [n.engine for n in p2] == ["hyperflare"]
+    assert recs[1].quant == "3.16bpw"
+    assert p2 == []
 
 
 def test_radeon_dgpu_recommendations() -> None:

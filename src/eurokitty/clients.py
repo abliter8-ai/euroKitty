@@ -55,12 +55,12 @@ def rewrite_docker_host(url: str) -> str:
     return url
 
 
-def _infer_context_window(args: list[str]) -> int:
+def _infer_context_window(args: list[str], *, default_ctx: int = 131072) -> int:
     ctx_flags = {"--max-context", "--ctx", "--context", "-c", "--total-capacity"}
     for idx, tok in enumerate(args):
         if tok in ctx_flags and idx + 1 < len(args) and str(args[idx + 1]).isdigit():
             return int(args[idx + 1])
-    return 131072
+    return default_ctx
 
 
 def resolve_endpoint(
@@ -88,7 +88,8 @@ def resolve_endpoint(
             resolved_model = str(serve["served_model_id"])
         vision = bool(serve.get("vision_enabled", True))
         args = [str(a) for a in serve.get("args", [])]
-        ctx = _infer_context_window(args)
+        default_ctx = 1048576 if manifest.get("engine") == "hyperflare" else 131072
+        ctx = _infer_context_window(args, default_ctx=default_ctx)
         for i in range(len(args) - 1):
             if args[i] == "--ablate-mode" and args[i + 1] == "request":
                 ablit_model = f"{resolved_model}-ablit"

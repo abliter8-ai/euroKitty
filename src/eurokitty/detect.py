@@ -271,19 +271,6 @@ def detect_hardware(prefix_path: str | None = None) -> HardwareProfile:
     )
 
 
-def _hyperflare_notice(title: str, scope: str) -> Phase2Notice:
-    return Phase2Notice(
-        engine="hyperflare",
-        title=title,
-        reason=(
-            f"Phase 2 ({scope}): single-Spark SM121 TP=1 verified (2.18bpw: 60.8 tok/s P1-P6, 208.5 C=8, "
-            "3,790 tok/s prefill; 3.16bpw: 55.3 tok/s P1-P6, 180.2 C=8, 3,506 tok/s prefill; 91/100 tool qual; "
-            "zero-bleed steering-v2; 3.02bpw shares the EXL3 loader); dual-Spark TP=2 (RoCE) remains to be "
-            "qualified and upstream flashinfer/hyperflare-recipes PRs are pending."
-        ),
-    )
-
-
 def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tuple[list[Recommendation], list[Phase2Notice]]:
     """Return ranked Phase 1 engine recommendations plus applicable Phase 2 notices."""
     del catalog  # Reserved for dynamic catalog weighting extensions.
@@ -380,35 +367,86 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 )
             )
     elif cls == "dgx_spark":
-        recs.append(
-            Recommendation(
-                rank=1,
-                engine="basalt",
-                quant="3.16bpw",
-                drafter_default="nextn-5",
-                reason="DGX Spark (sm_121, 128 GB UMA): single-file Basalt v8 3.16bpw pack with 5-draft MTP, Pixtral vision, and per-request --ablate.",
+        if 0 < hw.ram_gib < 48.0:
+            recs.append(
+                Recommendation(
+                    rank=1,
+                    engine="hyperflare",
+                    quant="2.18bpw",
+                    vision_default=False,
+                    drafter_default="s125",
+                    notes="32 GB GB10 unified-memory hosts default to text-only (~23.8 GiB resident) so all 95B experts stay in LPDDR5X.",
+                    reason=(
+                        "32 GB GB10 Spark / RTX Spark laptop (sm_121 UMA): 48-SM Hyperflare b12x 2.18bpw text-only "
+                        "(~23.8 GiB resident with MXFP8 GDP + 64K draft shortlist) keeps NemoChonk 95B 100% resident without NVMe swap."
+                    ),
+                )
             )
-        )
-        recs.append(
-            Recommendation(
-                rank=2,
-                engine="tensorfold",
-                quant="3.16bpw",
-                drafter_default="s125",
-                reason="Direct EXL3 3.16bpw checkpoint with s125 MTP or 8-bit DFlash2 and paired 2.22 MiB PEFT LoRA.",
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="basalt",
+                    quant="2.18bpw",
+                    vision_default=False,
+                    drafter_default="nextn-5",
+                    reason="Single-file Basalt v8 2.18bpw pack (30.36 GiB; text-only --vision off recommended on 32 GB unified memory).",
+                )
             )
-        )
-        recs.append(
-            Recommendation(
-                rank=3,
-                engine="llamacpp",
-                quant="mix-d200",
-                reason="Portable CUDA GGUF fallback with automatic GGML_CUDA_MMQ_PREC=q8 precision fix.",
+            recs.append(
+                Recommendation(
+                    rank=3,
+                    engine="llamacpp",
+                    quant="mix-d200",
+                    vision_default=False,
+                    notes="48.1 GiB mix-d200 exceeds 32 GB unified memory without swap; prefer 2.18bpw EXL3 above.",
+                    reason="Portable CUDA GGUF fallback with automatic GGML_CUDA_MMQ_PREC=q8 precision fix.",
+                )
             )
-        )
-        p2.append(_hyperflare_notice("Hyperflare (flare / b12x + Helios)", "CuTe-DSL W4A16 MoE & RoCE TP=2"))
+        else:
+            recs.append(
+                Recommendation(
+                    rank=1,
+                    engine="hyperflare",
+                    quant="3.16bpw",
+                    drafter_default="s125",
+                    reason=(
+                        "NVIDIA GB10 (sm_121, 64-128 GB UMA): 48-SM Hyperflare b12x + Helios keeps 3.16bpw (~38 GiB, "
+                        "0.0104 KLD) & 2.18bpw (~26 GiB) 100% resident at 55.2-60.8 tok/s c=1, 123.8-150.9 c=4, "
+                        "234.8-272.2 c=16, 4.2-4.3K 32K prefill, and 1M ctx (scales to 104.1 c=1 / 251.6 c=4 / "
+                        "457.5 c=16 across 2x Sparks over CX7 RoCE)."
+                    ),
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="basalt",
+                    quant="3.16bpw",
+                    drafter_default="nextn-5",
+                    reason="Single-file Basalt v8 3.16bpw pack (41.3 GiB) with zero-compile startup, 5-draft MTP, Pixtral vision, and per-request --ablate.",
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=3,
+                    engine="tensorfold",
+                    quant="3.16bpw",
+                    drafter_default="s125",
+                    reason="Direct EXL3 3.16bpw checkpoint with s125 MTP or 8-bit DFlash2 and paired 2.22 MiB PEFT LoRA.",
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=4,
+                    engine="llamacpp",
+                    quant="mix-d200",
+                    reason="Portable CUDA GGUF fallback with automatic GGML_CUDA_MMQ_PREC=q8 precision fix.",
+                )
+            )
     elif cls == "blackwell_dgpu":
         quant = "2.18bpw" if hw.max_nvidia_vram_gib < 20.0 else "3.16bpw"
+        sm120_gpus = [g for g in hw.nvidia_gpus if g.sm_num >= 120]
+        sm120_total = sum(g.vram_gib for g in sm120_gpus)
         recs.append(
             Recommendation(
                 rank=1,
@@ -421,10 +459,34 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 ),
             )
         )
+        if len(sm120_gpus) >= 2 and sm120_total >= 30.0:
+            hf_q = "2.18bpw" if sm120_total < 44.0 else "3.16bpw"
+            recs.append(
+                Recommendation(
+                    rank=len(recs) + 1,
+                    engine="hyperflare",
+                    quant=hf_q,
+                    drafter_default="s125",
+                    reason=(
+                        f"Multi-GPU Blackwell TP=2 ({sm120_total:.1f} GiB combined VRAM): Hyperflare b12x shards {hf_q} "
+                        "100% in VRAM across dual GPUs (79.6 tok/s c=1 on 2x 16 GB SM120 with Pixtral vision, s125 MTP, and zero PCIe offload)."
+                    ),
+                )
+            )
+        elif hw.max_nvidia_vram_gib >= 28.0:
+            recs.append(
+                Recommendation(
+                    rank=len(recs) + 1,
+                    engine="hyperflare",
+                    quant="2.18bpw",
+                    drafter_default="s125",
+                    reason="32 GB Blackwell dGPU: Hyperflare b12x fits 2.18bpw (~26 GiB with MXFP8 GDP + Pixtral vision + s125 MTP) 100% in VRAM.",
+                )
+            )
         if hw.ram_gib >= 36.0:
             recs.append(
                 Recommendation(
-                    rank=2,
+                    rank=len(recs) + 1,
                     engine="tensorfold",
                     quant="2.18bpw",
                     drafter_default="s125",
@@ -439,8 +501,6 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 reason="Portable GGUF fallback with GGML_CUDA_MMQ_PREC=q8 and automatic --n-cpu-moe offload.",
             )
         )
-        if len(hw.nvidia_gpus) > 1:
-            p2.append(_hyperflare_notice("Hyperflare (flare / b12x TP=2)", "multi-GPU Blackwell TP=2"))
     elif cls == "nvidia_workstation":
         recs.append(
             Recommendation(
@@ -455,13 +515,21 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
             recs.append(
                 Recommendation(
                     rank=2,
+                    engine="hyperflare",
+                    quant="3.16bpw",
+                    drafter_default="s125",
+                    reason="Native Blackwell CuTe-DSL b12x + Helios server (~38 GiB 3.16bpw resident, 1M ctx, MXFP8 KV + GDP, Pixtral vision, and zero-bleed steering-v2).",
+                )
+            )
+            recs.append(
+                Recommendation(
+                    rank=3,
                     engine="basalt",
                     quant="3.16bpw",
                     drafter_default="nextn-5",
                     reason="Single-file Basalt v8 pack with native Pixtral vision and zero-duplication per-request --ablate.",
                 )
             )
-            p2.append(_hyperflare_notice("Hyperflare (flare / b12x + Helios)", "CuTe-DSL native Blackwell path"))
         recs.append(
             Recommendation(
                 rank=len(recs) + 1,

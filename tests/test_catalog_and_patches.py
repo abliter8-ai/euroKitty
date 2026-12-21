@@ -10,10 +10,15 @@ def test_catalog_phases_match_plan() -> None:
     cat = load_catalog()
     p1 = set(phase1_engines(cat))
     p2 = set(phase2_engines(cat))
-    assert p1 == {"faf", "crucible", "gufo", "basalt", "strata", "tensorfold", "llamacpp"}
-    assert p2 == {"hyperflare", "apple_silicon_metal"}
+    assert p1 == {"faf", "crucible", "gufo", "basalt", "hyperflare", "strata", "tensorfold", "llamacpp"}
+    assert p2 == {"apple_silicon_metal"}
     assert cat["engines"]["gufo"]["pinned_commit"] == "aa627d6c5fd4f6b8a6846c7be06c4164593999cb"
-    assert cat["engines"]["hyperflare"]["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
+    hf = cat["engines"]["hyperflare"]
+    assert hf["pinned_commit"] == "586daf66c025da2e818fd89202c0140b381479de"
+    assert hf["flashinfer_commit"] == "b7978531301278b14baefa4898de7f1cda2152c5"
+    assert hf["recipes_commit"] == "d82999f0b88d4684ed0ac2ec85fc2478c4dc4811"
+    assert len(hf["upstream_prs"]) == 3
+    assert hf["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
 
 
 def test_all_exl3_tiers_have_paired_peft_loras() -> None:

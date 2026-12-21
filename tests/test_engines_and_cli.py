@@ -14,7 +14,12 @@ from eurokitty.detect import AmdGpu, HardwareProfile, NvidiaGpu
 from eurokitty.doctor import build_split_color_png, run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
 from eurokitty.engines.base import materialise_install
-from eurokitty.weights import build_tensorfold_ablit_view, execute_downloads, verify_sha256sums
+from eurokitty.weights import (
+    build_tensorfold_ablit_view,
+    convert_sidecar_to_flare_v2,
+    execute_downloads,
+    verify_sha256sums,
+)
 
 
 def _hw_for_engine(engine: str) -> HardwareProfile:
@@ -41,6 +46,14 @@ def _hw_for_engine(engine: str) -> HardwareProfile:
             ram_gib=64.0,
             free_disk_gib=400.0,
             nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+        )
+    if engine == "hyperflare":
+        return HardwareProfile(
+            os_name="Linux",
+            arch="aarch64",
+            ram_gib=119.7,
+            free_disk_gib=500.0,
+            nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=122572, compute_cap="12.1")],
         )
     if engine == "strata":
         return HardwareProfile(
@@ -113,6 +126,16 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "--context 32768" in flat
         assert "--lora" in flat
         assert "adapter_model.safetensors" in res["download_steps"][0]
+    elif engine == "hyperflare":
+        assert "cargo build --release --manifest-path" in res["engine_steps"][0]
+        assert "setup_preparation.py link --flashinfer" in res["engine_steps"][0]
+        assert "convert_sidecar_to_flare_v2" in res["post_steps"][0]
+        assert "--no-gpu-kv-codec" in res["post_steps"][1]
+        assert "--gdp-quantization mxfp8" in res["post_steps"][1]
+        assert "--draft-vocab-size 65536" in res["post_steps"][1]
+        assert "--steering-sidecar" in res["post_steps"][1]
+        assert "run eurokitty/nemochonk-exl3-3.16bpw" in flat
+        assert "--core-parameter steering_scale=1.0" in flat
     elif engine == "llamacpp":
         assert "GGML_CUDA_MMQ_PREC=q8" in flat
         assert "--mmproj" in flat
@@ -224,6 +247,87 @@ def test_gufo_memory_tiers_and_ablation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported gufo drafter"):
         ENGINE_BUILDERS["gufo"](hw=hw_64, catalog=cat, prefix=tmp_path, drafter="dflash2")
+
+
+def test_hyperflare_tiers_tp2_and_steering_v2_converter(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw_32_spark = HardwareProfile(
+        os_name="Linux",
+        arch="aarch64",
+        ram_gib=31.2,
+        free_disk_gib=250.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=31948, compute_cap="12.1")],
+    )
+    plan_32 = ENGINE_BUILDERS["hyperflare"](
+        hw=hw_32_spark, catalog=cat, prefix=tmp_path, ablate=False, vision=False
+    )
+    assert plan_32.quant == "2.18bpw"
+    assert len(plan_32.downloads) == 1
+    assert len(plan_32.post_download_cmds) == 1
+    exp_32 = plan_32.post_download_cmds[0].cmd
+    assert "--language-model-only" in exp_32
+    assert "--draft-vocab-size" in exp_32
+    assert "--gpus" not in exp_32
+    assert "--core-parameter" not in plan_32.serve.args
+
+    hw_dual_16 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[
+            NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0"),
+            NvidiaGpu(name="NVIDIA GeForce RTX 5060 Ti", vram_mib=16311, compute_cap="12.0"),
+        ],
+    )
+    plan_tp2 = ENGINE_BUILDERS["hyperflare"](
+        hw=hw_dual_16, catalog=cat, prefix=tmp_path, ablate=True, vision=True
+    )
+    assert plan_tp2.quant == "2.18bpw"
+    exp_tp2 = plan_tp2.post_download_cmds[1].cmd
+    assert "--gpus" in exp_tp2 and exp_tp2[exp_tp2.index("--gpus") + 1] == "0,1"
+    assert "--draft-vocab-size" not in exp_tp2  # TP1-only optimization
+    assert "--gpus" in plan_tp2.serve.args and "0,1" in plan_tp2.serve.args
+
+    with pytest.raises(ValueError, match="Unsupported hyperflare quant"):
+        ENGINE_BUILDERS["hyperflare"](hw=hw_32_spark, catalog=cat, prefix=tmp_path, quant="4.0bpw")
+    with pytest.raises(ValueError, match="Unsupported hyperflare drafter"):
+        ENGINE_BUILDERS["hyperflare"](hw=hw_32_spark, catalog=cat, prefix=tmp_path, drafter="dflash2")
+
+    # Verify pure-stdlib BF16 + F32 flare-runtime-steering-v2 conversion
+    # Layer 0: BF16 4x2 orthonormal columns e0=(1,0,0,0), e1=(0,1,0,0); s.0=(1.0, 0.75)
+    b0_f32 = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    b0_bf16 = b"".join(struct.pack("<H", struct.unpack("<I", struct.pack("<f", v))[0] >> 16) for v in b0_f32)
+    s0_f32 = struct.pack("<2f", 1.0, 0.75)
+    hdr_obj = {
+        "B.0": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [0, len(b0_bf16)]},
+        "s.0": {"dtype": "F32", "shape": [2], "data_offsets": [len(b0_bf16), len(b0_bf16) + len(s0_f32)]},
+    }
+    hdr_raw = json.dumps(hdr_obj).encode("utf-8")
+    src_st = tmp_path / "abliteration_edit.safetensors"
+    dst_st = tmp_path / "steering_v2.safetensors"
+    src_st.write_bytes(struct.pack("<Q", len(hdr_raw)) + hdr_raw + b0_bf16 + s0_f32)
+
+    convert_sidecar_to_flare_v2(src_st, dst_st, expected_hidden_size=4, expected_layer_count=2)
+    out_raw = dst_st.read_bytes()
+    out_hlen = struct.unpack("<Q", out_raw[:8])[0]
+    assert out_hlen % 8 == 0
+    out_hdr = json.loads(out_raw[8 : 8 + out_hlen].decode("utf-8"))
+    assert out_hdr["__metadata__"] == {
+        "format": "flare-runtime-steering-v2",
+        "read_site": "post_o_proj",
+        "schema_version": "2",
+    }
+    assert out_hdr["layers.0.basis"]["shape"] == [2, 4]
+    b_start, b_end = out_hdr["layers.0.basis"]["data_offsets"]
+    basis_vals = struct.unpack("<8f", out_raw[8 + out_hlen + b_start : 8 + out_hlen + b_end])
+    assert basis_vals == (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+    # Reject out-of-range strength (> 2.0)
+    bad_s = struct.pack("<2f", 1.0, 2.5)
+    src_st.write_bytes(struct.pack("<Q", len(hdr_raw)) + hdr_raw + b0_bf16 + bad_s)
+    with pytest.raises(ValueError, match="strengths in \\[0.0, 2.0\\]"):
+        convert_sidecar_to_flare_v2(src_st, dst_st, expected_hidden_size=4, expected_layer_count=2)
 
 
 def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:

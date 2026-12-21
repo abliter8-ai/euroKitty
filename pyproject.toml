@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "euroKitty"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -21,6 +21,7 @@ keywords = [
     "basalt",
     "crucible",
     "gufo",
+    "hyperflare",
     "strata",
     "tensorfold",
     "llama.cpp",

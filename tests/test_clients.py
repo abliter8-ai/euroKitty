@@ -43,6 +43,26 @@ def test_resolve_endpoint_from_manifest_and_overrides(tmp_path: Path) -> None:
     assert ep_over.model_id == "custom-id"
     assert ep_over.ablit_model_id is None
 
+    hf_dir = tmp_path / "hf"
+    hf_dir.mkdir()
+    (hf_dir / "install-manifest.json").write_text(
+        json.dumps(
+            {
+                "engine": "hyperflare",
+                "quant": "3.16bpw",
+                "serve": {
+                    "health_url": "http://127.0.0.1:8080/v1/models",
+                    "served_model_id": "NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw",
+                    "vision_enabled": True,
+                    "args": ["run", "eurokitty/nemochonk-exl3-3.16bpw", "--host", "127.0.0.1", "--port", "8080"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ep_hf = resolve_endpoint(hf_dir)
+    assert ep_hf.context_window == 1048576
+
 
 def test_omp_merge_and_idempotent_write(tmp_path: Path) -> None:
     ep = EndpointInfo(

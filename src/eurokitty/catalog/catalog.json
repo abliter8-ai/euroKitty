@@ -146,16 +146,29 @@
       "summary": "Universal GGUF fallback with BF16 Pixtral projector and optional per-request rank-3 LoRA"
     },
     "hyperflare": {
-      "phase": 2,
-      "status": "phase2",
+      "phase": 1,
+      "status": "ready",
       "license": "Apache-2.0",
-      "repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+      "repo_url": "https://github.com/abliter8-ai/hyperflare-inference.git",
+      "pinned_commit": "586daf66c025da2e818fd89202c0140b381479de",
+      "flashinfer_repo_url": "https://github.com/abliter8-ai/flashinfer.git",
+      "flashinfer_commit": "b7978531301278b14baefa4898de7f1cda2152c5",
+      "recipes_repo_url": "https://github.com/abliter8-ai/hyperflare-recipes.git",
+      "recipes_commit": "d82999f0b88d4684ed0ac2ec85fc2478c4dc4811",
+      "upstream_prs": [
+        "https://github.com/NVIDIA/hyperflare-inference/pull/1302",
+        "https://github.com/local-inference-lab/flashinfer/pull/644",
+        "https://github.com/local-inference-lab/hyperflare-recipes/pull/596"
+      ],
+      "binary_default": "flare",
       "supported_quants": ["3.16bpw", "3.02bpw", "2.18bpw"],
       "default_quant": "3.16bpw",
+      "supported_drafters": ["s125", "none"],
+      "default_drafter": "s125",
       "supports_vision": true,
       "supports_ablation": true,
       "ablation_mode": "steering-v2",
-      "summary": "Blackwell CuTe-DSL b12x / Helios EXL3 server — single-Spark SM121 TP=1 verified (2.18bpw: 60.8 tok/s P1-P6, 208.5 C=8, 3,790 pp; 3.16bpw: 55.3 tok/s P1-P6, 180.2 C=8, 3,506 pp; 91/100 tool qual; zero-bleed steering-v2); 3.02bpw shares loader; dual-Spark RoCE TP=2 and upstream PRs pending"
+      "summary": "Blackwell CuTe-DSL b12x / Helios mixed-width EXL3 server (sm_120/sm_121): 48-SM GB10 TP=1 (60.8/55.2 tok/s c=1, 150.9/123.8 c=4, 272.2/234.8 c=16), Dual-Spark CX7 RoCE TP=2 (104.1/97.7 c=1, 251.6/210.3 c=4, 457.5/406.1 c=16, ~30M KV), 32/64 GB GB10 & 2x16 GB SM120 TP=2 resident, Pixtral vision, 64K draft shortlist, and zero-bleed steering-v2"
     },
     "apple_silicon_metal": {
       "phase": 2,

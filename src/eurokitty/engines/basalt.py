@@ -24,7 +24,9 @@ def build_basalt_plan(
 ) -> InstallPlan:
     del drafter
     eng = catalog["engines"]["basalt"]
-    default_q = "2.18bpw" if (not hw.is_dgx_spark and 0 < hw.max_nvidia_vram_gib < 20.0) else eng["default_quant"]
+    low_mem_spark = hw.is_dgx_spark and 0 < hw.ram_gib < 48.0
+    low_vram_dgpu = not hw.is_dgx_spark and 0 < hw.max_nvidia_vram_gib < 20.0
+    default_q = "2.18bpw" if (low_mem_spark or low_vram_dgpu) else eng["default_quant"]
     chosen_quant = quant or default_q
     if chosen_quant not in eng["supported_quants"]:
         raise ValueError(f"Unsupported basalt quant {chosen_quant!r}; expected one of {eng['supported_quants']}")
