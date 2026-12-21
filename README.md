@@ -33,21 +33,6 @@
 
 Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`95.2B` total / `6.7B` active, `1M` native context) locally at peak speed means frontier-class intelligence no longer requires datacenter GPUs. `euroKitty` brings that scale to **everyone from a single `16 GB` `RTX 5060 Ti` / `5070 Ti` or `24 GB` `RTX 3090`, through `32–64 GB` laptops and mini-PCs, all the way to `128 GB` unified-memory workstations and dual-Spark RoCE clusters** — matching your exact machine to the right quant tier, Pixtral vision weights, speculative drafter (`s125` MTP or `DFlash2`), and optional abliteration adapter (`1.03 MB` per-request sidecar, `4.62 MB` per-request rank-3 GGUF LoRA, or paired `2.22 MiB` PEFT LoRA).
 
-<table>
-<tr>
-<td align="center" width="50%">
-<img src="https://abliter8-ai.b-cdn.net/a8-github/BB8E23CF-2554-4AFB-B1C2-A21C84E21ACF.png" alt="Engine-Kitty" width="180" /><br/>
-<b>Engine-Kitty · Hardware-Matched Runtimes</b><br/>
-<sub>Detects your GPU/APU and RAM pool, verifies SHA-256 patches, fetches locked weights, and generates a tuned <code>bin/serve.sh</code> + <code>eurokitty doctor</code> check.</sub>
-</td>
-<td align="center" width="50%">
-<img src="https://abliter8-ai.b-cdn.net/a8-github/EAF6F63F-B453-4CAB-BFAA-DFD4433A3F7B.png" alt="Agent-Kitty" width="180" /><br/>
-<b>Agent-Kitty · Instant Coding &amp; Chat Clients</b><br/>
-<sub>Wires your live endpoint straight into <a href="https://omp.sh/docs/quickstart"><code>omp</code></a> or <a href="https://docs.openwebui.com/getting-started/quick-start">Open WebUI</a> in one command. <code>kittyCart</code> (adaptable engram / domain-memory cartridges — Phase 2 WIP) in development.</sub>
-</td>
-</tr>
-</table>
-
 ### From a `16 GB` `RTX 5060 Ti` to Dual-Spark Clusters
 
 - **Mainstream `16–24 GB` desktop GPUs:** `Basalt v8` (`78.1–107.0 tok/s` proven on `16 GB` `RTX 5070 Ti`) and `Strata EXL3 v2` (`89.3 tok/s`, `256K` ctx, `0.62 s` GPU vision on `24 GB` `RTX 3090`) run full `95B` + vision + speculative drafting by streaming cold MoE experts cleanly across VRAM + system RAM.
@@ -139,6 +124,21 @@ eurokitty connect openwebui --owui-url http://127.0.0.1:3000 --owui-token "$OWUI
 
 - **`llama.cpp` (`mix-d200` GGUF):** Cross-platform CUDA, Vulkan, CPU, ARM64, and macOS fallback (`48.1 GiB` native `MXFP4` experts + GSQ-RCO trunk, `0.0188` KLD / `94.8%` top-1, companion `mmproj-BF16.gguf`, `4.62 MB` per-request rank-3 GGUF LoRA, Blackwell `q8` MMQ precision fix, and `14.5 tok/s` on `30 GiB` ARM64 laptops via `O_DIRECT` expert cache).
 - **Phase 2 Roadmap (`kittyCart` &amp; Apple Silicon):** **`kittyCart`** (work in progress, Phase 2) adds adaptable engram / domain-memory cartridges that attach persistent task knowledge and agent context to `euroKitty` endpoints; dedicated Apple Silicon Metal EXL3 stays Phase 2 (portable `llama.cpp` `mix-d200` and community `mlx-community` `oQ4e-mtp` are the recommended Mac paths today).
+
+<table>
+<tr>
+<td align="center" width="50%">
+<img src="https://abliter8-ai.b-cdn.net/a8-github/BB8E23CF-2554-4AFB-B1C2-A21C84E21ACF.png" alt="Engine-Kitty kittyCart" width="160" /><br/>
+<b>Engine-Kitty · <code>kittyCart</code> (Phase 2 WIP)</b><br/>
+<sub>Adaptable engram cartridge for engine, runtime tuning, and inference workflows.</sub>
+</td>
+<td align="center" width="50%">
+<img src="https://abliter8-ai.b-cdn.net/a8-github/EAF6F63F-B453-4CAB-BFAA-DFD4433A3F7B.png" alt="Agent-Kitty kittyCart" width="160" /><br/>
+<b>Agent-Kitty · <code>kittyCart</code> (Phase 2 WIP)</b><br/>
+<sub>Adaptable engram cartridge for agentic coding, tool-use, and chat workflows.</sub>
+</td>
+</tr>
+</table>
 
 <a name="licence"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/licence.png" alt="Licence" height="58">
