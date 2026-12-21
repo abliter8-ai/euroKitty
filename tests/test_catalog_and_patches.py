@@ -16,9 +16,9 @@ def test_catalog_phases_match_plan() -> None:
     assert cat["engines"]["gufo"]["pinned_commit"] == "9b919a8c6f77aa2c37d90e95a7e9d35fb31ef241"
     assert cat["engines"]["gufo"]["release_tag"] == "v0.1.2"
     hf = cat["engines"]["hyperflare"]
-    assert hf["pinned_commit"] == "586daf66c025da2e818fd89202c0140b381479de"
-    assert hf["flashinfer_commit"] == "b7978531301278b14baefa4898de7f1cda2152c5"
-    assert hf["recipes_commit"] == "d82999f0b88d4684ed0ac2ec85fc2478c4dc4811"
+    assert hf["pinned_commit"] == "aaa88ef12e29ae647b12abc056d957a410ab1142"
+    assert hf["flashinfer_commit"] == "b74b14e8b0f359fbba451e15ec17c502385c2770"
+    assert hf["recipes_commit"] == "5075ec74392d7205a0bad0f2598e1241d2c380ca"
     assert len(hf["upstream_prs"]) == 3
     assert hf["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
 

@@ -495,7 +495,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     drafter_default="s125",
                     reason=(
                         f"Multi-GPU Blackwell TP=2 ({sm120_total:.1f} GiB combined VRAM): Hyperflare b12x shards {hf_q} "
-                        "100% in VRAM across dual GPUs (79.6 tok/s c=1 on 2x 16 GB SM120 with Pixtral vision, s125 MTP, and zero PCIe offload)."
+                        "in VRAM across dual GPUs (~13.7 GiB/rank planned footprint on 2x 16 GB SM120 with host-mapped embeddings, lm_head, and Pixtral vision; zero expert PCIe offload)."
                     ),
                 )
             )
