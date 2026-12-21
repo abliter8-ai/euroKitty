@@ -109,9 +109,17 @@
       "supported_quants": ["mix-d200"],
       "default_quant": "mix-d200",
       "supports_vision": true,
-      "supports_ablation": false,
-      "ablation_mode": "none",
-      "summary": "Universal CUDA, Vulkan, and CPU GGUF fallback with BF16 Pixtral projector"
+      "supports_ablation": true,
+      "ablation_mode": "gguf-lora-request",
+      "lora_release": "b13565",
+      "lora_release_sha256": {
+        "macos-arm64.tar.gz": "e99b49b20044ef858d92aa380d26aba685b1f3b28d5a8a4796aa6d55b8e43198",
+        "ubuntu-arm64.tar.gz": "a1d8b3f3ddb4be1962f64593b15252d32523d30319bbb1e0347134751bbab05c",
+        "ubuntu-cuda-13.5-arm64.tar.gz": "7d7795f5d54269a07174d193eceb71f9bfaf29c774bb3f520f16c7d10c458d72",
+        "ubuntu-cuda-13.5-x64.tar.gz": "6762b1174bc8e473e7f14509e432d36f5f01f7e540ca788670aecf182486d9a6",
+        "ubuntu-x64.tar.gz": "154966e1b5e4378993fdf7d5258cff0c113943986776b8c982ce8ac3c25dca1b"
+      },
+      "summary": "Universal GGUF fallback with BF16 Pixtral projector and optional per-request rank-3 LoRA"
     },
     "hyperflare": {
       "phase": 2,
@@ -230,6 +238,8 @@
       "repo_id": "abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO",
       "revision": "main",
       "gguf_file": "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mix-d200.gguf",
+      "lora_file": "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mix-d200-abliteration-r3.gguf",
+      "lora_sha256": "27a5a305b67ade26fd71cdc7c650b5c38339676c62eb81d3e7082c1634e2050a",
       "mmproj_file": "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mmproj-BF16.gguf",
       "license": "mistral-5-ecosystem-open-weight-license"
     }
