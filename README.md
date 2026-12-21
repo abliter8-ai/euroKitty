@@ -4,8 +4,6 @@
 
 <br/>
 
-<img src="https://abliter8-ai.b-cdn.net/a8-github/E7EC19F0-E1A4-4BCA-90EC-50905F933ECA.png" alt="euroKitty badge" width="96" />
-
 # euroKitty
 
 **Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B with GSQ-RCO and mixed-width EXL3 weights, Pixtral vision, speculative drafters, and abliteration adapters.**
