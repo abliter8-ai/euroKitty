@@ -1,9 +1,14 @@
 """Engine plan generation, CLI dry-run, doctor, and adapter view tests."""
 
 import hashlib
+import importlib
 import json
 from pathlib import Path
+import re
 import struct
+import sys
+import types
+import zlib
 
 import huggingface_hub
 import pytest
@@ -165,7 +170,7 @@ def test_llamacpp_request_lora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert eng["lora_release_sha256"]["macos-arm64.tar.gz"] in plan.engine_install_cmds[0].cmd[-1]
 
     def fake_download(*, repo_id, revision, local_dir, allow_patterns):
-        assert (repo_id, revision, allow_patterns) == (base.repo_id, "main", [filename])
+        assert (repo_id, revision, allow_patterns) == (base.repo_id, base.revision, [filename])
         (Path(local_dir) / filename).write_bytes(b"corrupt")
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_download)
@@ -497,3 +502,142 @@ def test_strix_halo_64gb_faf_and_crucible_configs(tmp_path: Path) -> None:
     cruc_plan = ENGINE_BUILDERS["crucible"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=False, vision=False)
     assert "--no-vision" in cruc_plan.serve.args
     assert "--vision" not in cruc_plan.serve.args
+
+
+def _normalise_plan_paths(obj, root: Path):
+    s = json.dumps(obj, sort_keys=True).replace(str(root), "<PREFIX>")
+    return json.loads(s)
+
+
+@pytest.mark.parametrize("engine", sorted(ENGINE_BUILDERS))
+def test_all_engines_ablate_vs_no_ablate_and_yes_default(
+    engine: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("eurokitty.cli.detect_hardware", lambda _p=None: _hw_for_engine(engine))
+
+    p_yes = tmp_path / "yes"
+    p_no = tmp_path / "no"
+    p_ab = tmp_path / "ab"
+
+    assert cli_main(["--no-banner", "install", "--engine", engine, "--prefix", str(p_yes), "--yes", "--dry-run", "--json"]) == 0
+    res_yes = json.loads(capsys.readouterr().out)["plan"]
+
+    assert cli_main(["--no-banner", "install", "--engine", engine, "--prefix", str(p_no), "--yes", "--no-ablate", "--dry-run", "--json"]) == 0
+    res_no = json.loads(capsys.readouterr().out)["plan"]
+
+    assert cli_main(["--no-banner", "install", "--engine", engine, "--prefix", str(p_ab), "--yes", "--ablate", "--dry-run", "--json"]) == 0
+    res_ab = json.loads(capsys.readouterr().out)["plan"]
+
+    norm_yes = _normalise_plan_paths(res_yes, p_yes)
+    norm_no = _normalise_plan_paths(res_no, p_no)
+    norm_ab = _normalise_plan_paths(res_ab, p_ab)
+
+    # Plain --yes must equal --no-ablate for EVERY engine (including Strata)
+    assert norm_yes == norm_no
+    assert norm_ab != norm_no
+
+    no_dl_text = json.dumps(norm_no["downloads"])
+    assert "Abliteration-LoRA" not in no_dl_text
+    assert "Uncensored" not in no_dl_text
+    assert "abliteration" not in no_dl_text.lower()
+
+    no_args = set(norm_no["serve"]["args"])
+    for flag in ("--uncensor", "--ablate", "--lora", "--lora-scaled", "--lora-init-without-apply", "steering_scale=1.0"):
+        assert flag not in no_args
+    assert "NemoChonk-Nano-95B-A7B-Abliter8-2.18bpw.strata" not in json.dumps(norm_no["serve"])
+
+    if engine == "strata":
+        assert str("<PREFIX>/models/strata-pack/NemoChonk-Nano-95B-A7B-Aligned-2.18bpw.strata") in norm_no["serve"]["args"]
+        assert "--lora" not in json.dumps(norm_no["post_download_cmds"])
+        assert len(norm_no["checksum_dirs"]) == 1
+        assert norm_no["warnings"] == []
+        assert str("<PREFIX>/models/strata-pack/NemoChonk-Nano-95B-A7B-Abliter8-2.18bpw.strata") in norm_ab["serve"]["args"]
+        assert "--lora" in json.dumps(norm_ab["post_download_cmds"])
+        assert any("Abliteration-LoRA" in d["repo_id"] for d in norm_ab["downloads"])
+        assert len(norm_ab["checksum_dirs"]) == 2
+
+
+@pytest.mark.parametrize("engine", sorted(ENGINE_BUILDERS))
+@pytest.mark.parametrize("ablate", [False, True])
+def test_all_engines_enforce_download_checksums(engine: str, ablate: bool, tmp_path: Path) -> None:
+    cat = load_catalog()
+    plan = ENGINE_BUILDERS[engine](
+        hw=_hw_for_engine(engine),
+        catalog=cat,
+        prefix=tmp_path,
+        ablate=ablate,
+        vision=True,
+    )
+    for dl in plan.downloads:
+        assert re.fullmatch(r"[0-9a-f]{40}", dl.revision), f"{engine}: unpinned revision {dl.revision!r}"
+        literal_patterns = [p for p in dl.allow_patterns if "*" not in p and "?" not in p]
+        covers_literals = bool(literal_patterns) and all(
+            dl.file_sha256 and pat in dl.file_sha256 for pat in literal_patterns
+        )
+        assert dl.verify_sha256sums or covers_literals, (
+            f"{engine}: download {dl.repo_id} lacks SHA256SUMS or complete file_sha256 verification"
+        )
+
+
+def test_execute_downloads_rejects_missing_sha256sums_and_corrupt_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eurokitty.weights import WeightDownload
+
+    # Missing SHA256SUMS must fail instead of silently passing
+    d_miss = tmp_path / "missing_sums"
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: Path(kw["local_dir"]).mkdir(parents=True, exist_ok=True))
+    with pytest.raises(FileNotFoundError, match="Missing SHA256SUMS"):
+        execute_downloads([WeightDownload(repo_id="x/y", revision="a" * 40, local_dir=str(d_miss), verify_sha256sums=True)])
+
+    cat = load_catalog()
+    for engine_name, corrupt_rel in [
+        ("faf", "Mistral-NanoChonk-95B-A7B-GSQ-RCO-d5.faf"),
+        ("llamacpp", "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mix-d200.gguf"),
+        ("crucible", "consolidated-00001-of-00004.safetensors"),
+    ]:
+        pdir = tmp_path / engine_name
+        plan = ENGINE_BUILDERS[engine_name](
+            hw=_hw_for_engine(engine_name),
+            catalog=cat,
+            prefix=pdir,
+            ablate=False,
+            vision=True,
+        )
+
+        def fake_dl(*, repo_id, revision, local_dir, allow_patterns):
+            root = Path(local_dir)
+            for pat in allow_patterns or []:
+                if "*" in pat:
+                    continue
+                fp = root / pat
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"corrupt-bytes")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_dl)
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            execute_downloads([plan.downloads[0]])
+
+
+def test_pack_exl3_makes_lora_optional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Provide lightweight compression.zstd stub when running under Python < 3.14
+    fake_comp = types.ModuleType("compression")
+    fake_zstd = types.ModuleType("compression.zstd")
+    fake_zstd.compress = zlib.compress
+    fake_comp.zstd = fake_zstd
+    monkeypatch.setitem(sys.modules, "compression", fake_comp)
+    monkeypatch.setitem(sys.modules, "compression.zstd", fake_zstd)
+
+    mod = importlib.import_module("eurokitty.patches.strata.pack_exl3")
+    importlib.reload(mod)
+    assert mod.OUT_ALIGNED == "NemoChonk-Nano-95B-A7B-Aligned-2.18bpw.strata"
+    assert mod.REV == load_catalog()["huggingface_repos"]["exl3_2.18bpw"]["revision"]
+
+    # Confirm --lora is optional at CLI parser level (missing --model fails, missing --lora is accepted)
+    monkeypatch.setattr(sys, "argv", ["pack_exl3.py", "--model", str(tmp_path), "--out", str(tmp_path)])
+    with pytest.raises(FileNotFoundError):
+        mod.main()

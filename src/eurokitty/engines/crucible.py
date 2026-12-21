@@ -37,20 +37,26 @@ def build_crucible_plan(
     ablit_dir = prefix / "models" / "abliteration"
     eng_dir = prefix / "engines" / "crucible"
 
+    base_files = dict(base_repo["files"])
     downloads = [
         WeightDownload(
             repo_id=base_repo["repo_id"],
-            revision=base_repo.get("revision", "main"),
+            revision=base_repo["revision"],
             local_dir=str(base_dir),
+            allow_patterns=tuple(base_files.keys()),
+            file_sha256=base_files,
             description="Mistral base NemoChonk-Nano-95B-A7B-Preview (includes BF16 Pixtral vision)",
         ),
         WeightDownload(
             repo_id=cruc_repo["repo_id"],
-            revision=cruc_repo.get("revision", "main"),
+            revision=cruc_repo["revision"],
             local_dir=str(overlay_dir),
-            allow_patterns=("overlays/c4/*", "drafters/c4-mtp-d5-s125.safetensors"),
-            verify_sha256sums=False,
-            file_sha256={"drafters/c4-mtp-d5-s125.safetensors": cruc_repo["draft_s125_sha256"]},
+            allow_patterns=("SHA256SUMS", "overlays/c4/*", "drafters/c4-mtp-d5-s125.safetensors"),
+            verify_sha256sums=True,
+            file_sha256={
+                "SHA256SUMS": cruc_repo["sha256sums_sha256"],
+                "drafters/c4-mtp-d5-s125.safetensors": cruc_repo["draft_s125_sha256"],
+            },
             description="Crucible C4 overlay and calibrated s125 depth-5 MTP drafter",
         ),
     ]
@@ -166,4 +172,5 @@ def build_crucible_plan(
             "Base model and Crucible overlays inherit Mistral 5 Ecosystem Open-Weight License.",
         ),
         warnings=tuple(warnings),
+        checksum_dirs=(str(overlay_dir),),
     )

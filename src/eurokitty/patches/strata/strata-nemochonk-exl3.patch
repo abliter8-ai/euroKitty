@@ -1216,7 +1216,7 @@ index 7096034..7ba4584 100644
          return false;
      }
 +    if (ip586) {
-+        if (lora_count != 72) bad_exl3("expected all 72 LoRA pairs");
++        if (lora_count != 0 && lora_count != 72) bad_exl3("expected 0 or 72 LoRA pairs");
 +        std::fprintf(stderr, "[ncx] EXL3 trunk tensors: %d total (%d kept compressed EXL3 in VRAM); PEFT rank 3 enabled on %d projections\n",
 +                     exl3_linears, exl3_compressed_linears, lora_count);
 +    }

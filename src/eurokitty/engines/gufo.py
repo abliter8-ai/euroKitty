@@ -46,10 +46,10 @@ def build_gufo_plan(
         downloads.append(
             WeightDownload(
                 repo_id=lora_repo["repo_id"],
-                revision=lora_repo.get("revision", "main"),
+                revision=lora_repo["revision"],
                 local_dir=str(lora_dir),
-                allow_patterns=("adapter_config.json", "adapter_model.safetensors"),
-                verify_sha256sums=False,
+                allow_patterns=("adapter_config.json", "adapter_model.safetensors", "SHA256SUMS"),
+                verify_sha256sums=True,
                 file_sha256={"adapter_model.safetensors": lora_repo["adapter_sha256"]},
                 description=f"Paired 2.3 MB rank-3 PEFT abliteration LoRA ({chosen_quant})",
             )

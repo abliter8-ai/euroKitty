@@ -1,6 +1,7 @@
 """Catalog schema, Phase 1/2 split, PEFT LoRA parity, and patch digest checks."""
 
 import copy
+import re
 import pytest
 
 from eurokitty.catalog import load_catalog, phase1_engines, phase2_engines, verify_bundled_patches
@@ -44,3 +45,31 @@ def test_bundled_patches_verify_and_detect_tampering() -> None:
     tampered["bundled_patches"][vision]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_bundled_patches(tampered)
+
+
+def test_all_hf_revisions_are_pinned_commit_shas_and_hashes_present() -> None:
+    cat = load_catalog()
+    repos = cat["huggingface_repos"]
+    for key, info in repos.items():
+        rev = info.get("revision")
+        assert isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev), (
+            f"huggingface_repos[{key!r}] revision must be a 40-char commit SHA, got {rev!r}"
+        )
+
+    base = repos["base_model"]
+    assert len(base["tekken_sha256"]) == 64
+    assert len(base["files"]) == 7
+    for fname, digest in base["files"].items():
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"Invalid hash for base_model {fname}"
+
+    faf = repos["faf"]
+    for field in ("weights_sha256", "vision_sha256", "sha256sums_sha256"):
+        assert re.fullmatch(r"[0-9a-f]{64}", faf[field])
+
+    cruc = repos["crucible"]
+    for field in ("draft_s125_sha256", "sha256sums_sha256"):
+        assert re.fullmatch(r"[0-9a-f]{64}", cruc[field])
+
+    gguf = repos["gguf"]
+    for field in ("gguf_sha256", "mmproj_sha256", "lora_sha256", "sha256sums_sha256"):
+        assert re.fullmatch(r"[0-9a-f]{64}", gguf[field])

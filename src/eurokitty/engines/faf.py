@@ -34,25 +34,27 @@ def build_faf_plan(
     config_path = prefix / "config" / "faf-server.conf"
     bin_path = eng["binary_default"]
 
-    patterns = ["Mistral-NanoChonk-95B-A7B-GSQ-RCO-d5.faf"]
+    patterns = [repo["weights_file"]]
+    faf_hashes = {repo["weights_file"]: repo["weights_sha256"]}
     if vision:
-        patterns.append("vision.faf")
+        patterns.append(repo["vision_file"])
+        faf_hashes[repo["vision_file"]] = repo["vision_sha256"]
 
     downloads = (
         WeightDownload(
             repo_id=repo["repo_id"],
-            revision=repo.get("revision", "main"),
+            revision=repo["revision"],
             local_dir=str(models_dir),
             allow_patterns=tuple(patterns),
-            verify_sha256sums=False,
+            file_sha256=faf_hashes,
             description="faf quantized weights and optional vision encoder",
         ),
         WeightDownload(
             repo_id=base_repo["repo_id"],
-            revision=base_repo.get("revision", "main"),
+            revision=base_repo["revision"],
             local_dir=str(models_dir),
             allow_patterns=("tekken.json",),
-            verify_sha256sums=False,
+            file_sha256={"tekken.json": base_repo["tekken_sha256"]},
             description="Mistral 5 tekken.json tokenizer for faf-server",
         ),
     )

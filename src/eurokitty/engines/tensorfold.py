@@ -54,7 +54,7 @@ def build_tensorfold_plan(
         downloads.append(
             WeightDownload(
                 repo_id=lora_repo["repo_id"],
-                revision=lora_repo.get("revision", "main"),
+                revision=lora_repo["revision"],
                 local_dir=str(lora_dir),
                 verify_sha256sums=True,
                 description=f"Rank-3 PEFT Abliteration LoRA minted for {chosen_quant}",

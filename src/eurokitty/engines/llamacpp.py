@@ -45,15 +45,18 @@ def build_llamacpp_plan(
     eng_dir = prefix / "engines" / "llamacpp"
 
     patterns = [gguf_repo["gguf_file"]]
+    main_hashes = {gguf_repo["gguf_file"]: gguf_repo["gguf_sha256"]}
     if vision:
         patterns.append(gguf_repo["mmproj_file"])
+        main_hashes[gguf_repo["mmproj_file"]] = gguf_repo["mmproj_sha256"]
 
     downloads = (
         WeightDownload(
             repo_id=gguf_repo["repo_id"],
-            revision=gguf_repo.get("revision", "main"),
+            revision=gguf_repo["revision"],
             local_dir=str(models_dir),
             allow_patterns=tuple(patterns),
+            file_sha256=main_hashes,
             description="GSQ-RCO mix-d200 GGUF + BF16 Pixtral projector",
         ),
     )
@@ -87,7 +90,7 @@ def build_llamacpp_plan(
         downloads = (
             WeightDownload(
                 repo_id=gguf_repo["repo_id"],
-                revision=gguf_repo.get("revision", "main"),
+                revision=gguf_repo["revision"],
                 local_dir=str(models_dir),
                 allow_patterns=(adapter,),
                 file_sha256={adapter: gguf_repo["lora_sha256"]},

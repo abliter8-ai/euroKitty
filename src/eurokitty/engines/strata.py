@@ -18,7 +18,7 @@ def build_strata_plan(
     quant: str | None = None,
     vision: bool = True,
     drafter: str | None = None,
-    ablate: bool = True,
+    ablate: bool = False,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
@@ -49,19 +49,22 @@ def build_strata_plan(
             verify_sha256sums=True,
             description="2.18bpw GSQ-RCO EXL3 checkpoint + embedded s125 MTP overlay",
         ),
-        WeightDownload(
-            repo_id=lora_repo["repo_id"],
-            revision=lora_repo.get("revision", "main"),
-            local_dir=str(lora_dir),
-            verify_sha256sums=True,
-            description="Rank-3 PEFT Abliteration LoRA minted specifically for 2.18bpw",
-        ),
     ]
+    if ablate:
+        downloads.append(
+            WeightDownload(
+                repo_id=lora_repo["repo_id"],
+                revision=lora_repo["revision"],
+                local_dir=str(lora_dir),
+                verify_sha256sums=True,
+                description="Rank-3 PEFT Abliteration LoRA minted specifically for 2.18bpw",
+            )
+        )
     if vision:
         downloads.append(
             WeightDownload(
                 repo_id=vis_repo["repo_id"],
-                revision=vis_repo.get("revision", "main"),
+                revision=vis_repo["revision"],
                 local_dir=str(vis_dir),
                 allow_patterns=(vis_repo["filename"],),
                 file_sha256={vis_repo["filename"]: vis_repo["sha256"]},
@@ -106,12 +109,18 @@ def build_strata_plan(
         ),
     )
 
+    lora_flag = f" --lora {lora_dir}" if ablate else ""
+    pack_filename = (
+        "NemoChonk-Nano-95B-A7B-Abliter8-2.18bpw.strata"
+        if ablate
+        else "NemoChonk-Nano-95B-A7B-Aligned-2.18bpw.strata"
+    )
     repack_script = (
         f"set -e; "
         f"PKG_DIR=$(python3 -c 'import eurokitty, pathlib; print(pathlib.Path(eurokitty.__file__).resolve().parent)'); "
         f"mkdir -p {pack_dir}; "
         f"cp -f \"$PKG_DIR/{counts_rel}\" {pack_dir}/public_expert_counts.tsv; "
-        f"python3 \"$PKG_DIR/{pack_rel}\" --model {exl3_dir} --lora {lora_dir} --out {pack_dir}"
+        f"python3 \"$PKG_DIR/{pack_rel}\" --model {exl3_dir}{lora_flag} --out {pack_dir}"
     )
     post_cmds = (
         BuildCommand(
@@ -122,8 +131,6 @@ def build_strata_plan(
     )
 
     warnings: list[str] = []
-    if not ablate:
-        warnings.append("Strata pack_exl3.py embeds the matched rank-3 PEFT LoRA checksum; keeping PEFT LoRA active.")
     if hw.amd_gpus and not hw.nvidia_gpus:
         warnings.append("Radeon ROCm builds use Strata HIP path; NVIDIA CUDA builds compile with nvcc.")
 
@@ -131,7 +138,7 @@ def build_strata_plan(
     serve_args: list[str] = [
         "--serve",
         "--model",
-        str(pack_dir / "NemoChonk-Nano-95B-A7B-Abliter8-2.18bpw.strata"),
+        str(pack_dir / pack_filename),
         "--ctx",
         "262144",
         "--spec",
@@ -178,5 +185,5 @@ def build_strata_plan(
             "EXL3 checkpoint, s125, Vision.strata, and 2.18bpw PEFT LoRA inherit Mistral 5 Ecosystem Open-Weight License.",
         ),
         warnings=tuple(warnings),
-        checksum_dirs=(str(exl3_dir), str(lora_dir)),
+        checksum_dirs=(str(exl3_dir), str(lora_dir)) if ablate else (str(exl3_dir),),
     )

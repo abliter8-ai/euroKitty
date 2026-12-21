@@ -12,11 +12,12 @@ from pathlib import Path
 import re
 import struct
 
-REV = "6b5cbeb2998352c3156d1f7d18807d3f2651e5af"
+REV = "bd1ac1c359235b27d8631ac1b2c049282e7d4267"
 BASE = "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw"
 ADAPTER = "cf424f86c1bb894b36d52171aa18c5447699f7bbbac1ce51c575965109512fda"
 OVERLAY = "mtp-s125-bf16-overlay.safetensors"
 OUT = "NemoChonk-Nano-95B-A7B-Abliter8-2.18bpw.strata"
+OUT_ALIGNED = "NemoChonk-Nano-95B-A7B-Aligned-2.18bpw.strata"
 PAGE = 4096
 CHUNK = 4 << 20
 
@@ -85,7 +86,7 @@ def copy_tensors(f, items, digest):
             length -= len(buf)
 
 
-def emit(output, tensors, head):
+def emit(output, tensors, head, expected_lora=0):
     temp = output.with_suffix(".partial")
     base = "mtp.layers." if head else "model.language_model.layers."
     layers = [i for i in range(1 if head else 40) if base+str(i)+".ffn.experts.0.w1.trellis" in tensors]
@@ -121,7 +122,7 @@ def emit(output, tensors, head):
             trunk.append(dict(name=name,format=fmt,shape=shape,offset=off-start,bytes=f.tell()-off))
         sec[1] = (start,f.tell()-start)
         pairs = sum(".lora_A." in k for k in records)
-        require(pairs==(0 if head else 72),"adapter count")
+        require(pairs==(0 if head else expected_lora),"adapter count")
         for a in records:
             if ".lora_A." in a:
                 require(a.replace(".lora_A.",".") in records and a.replace("_A.","_B.") in records,a)
@@ -145,7 +146,7 @@ def emit(output, tensors, head):
         sec[3] = (align(),len(slabs))
         f.write(slabs)
         manifest = dict(ip586_exl3=True, source=BASE, revision=REV, s125=head,
-                        lora_sha256=None if head else ADAPTER, expert_k2_counts=widths,
+                        lora_sha256=(ADAPTER if (not head and expected_lora) else None), expert_k2_counts=widths,
                         all_megatron_layer_ids=list(range(1 if head else 40)),moe_layer_ids=layers,
                         num_experts_per_layer=512,trunk_tensors=trunk)
         encoded = zstd.compress(json.dumps(manifest,separators=(',',':')).encode())
@@ -177,8 +178,9 @@ def emit(output, tensors, head):
 
 def main():
     parser=argparse.ArgumentParser()
-    for arg in ("model","lora","out"):
-        parser.add_argument("--"+arg,type=Path,required=True)
+    parser.add_argument("--model",type=Path,required=True)
+    parser.add_argument("--lora",type=Path,required=False,default=None,help="Optional PEFT rank-3 LoRA directory; omit for aligned pack")
+    parser.add_argument("--out",type=Path,required=True)
     a=parser.parse_args()
     idx=json.loads((a.model/"model.safetensors.index.json").read_text())["weight_map"]
     require(sum(v==OVERLAY for v in idx.values())==18,"missing s125 overlay")
@@ -186,14 +188,20 @@ def main():
     require(q["quant_method"]=="exl3" and q["bpw"]==2.1833 and q["codebook"]=="mul1","wrong model")
     files={name:shard(a.model/name) for name in set(idx.values())}
     text={k:files[v][k] for k,v in idx.items() if k.startswith(("model.language_model.","lm_head.","mtp."))}
-    adapter=a.lora/"adapter_model.safetensors"
-    cfg=json.loads((a.lora/"adapter_config.json").read_text())
-    require(cfg["base_model_name_or_path"]==BASE and cfg["r"]==cfg["lora_alpha"]==3,"wrong adapter")
-    require(hashlib.sha256(adapter.read_bytes()).hexdigest()==ADAPTER,"adapter checksum")
-    text.update(shard(adapter))
+    if a.lora is not None:
+        adapter=a.lora/"adapter_model.safetensors"
+        cfg=json.loads((a.lora/"adapter_config.json").read_text())
+        require(cfg["base_model_name_or_path"]==BASE and cfg["r"]==cfg["lora_alpha"]==3,"wrong adapter")
+        require(hashlib.sha256(adapter.read_bytes()).hexdigest()==ADAPTER,"adapter checksum")
+        text.update(shard(adapter))
+        expected_lora=72
+        out_name=OUT
+    else:
+        expected_lora=0
+        out_name=OUT_ALIGNED
     a.out.mkdir(parents=True,exist_ok=True)
-    emit(a.out/"s125.strata",text,True)
-    emit(a.out/OUT,text,False)
+    emit(a.out/"s125.strata",text,True,0)
+    emit(a.out/out_name,text,False,expected_lora)
 
 
 if __name__=="__main__":

@@ -137,7 +137,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     ablate = args.ablate
     if ablate is None:
         if args.yes:
-            ablate = engine_name == "strata"
+            ablate = False
         elif sys.stdin.isatty() and eng_meta.get("supports_ablation"):
             ans = input("Enable abliteration adapter? [y/N]: ").strip().lower()
             ablate = ans in ("y", "yes")

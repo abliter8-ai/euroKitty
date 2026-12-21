@@ -41,7 +41,7 @@ def build_basalt_plan(
     downloads = [
         WeightDownload(
             repo_id=basalt_repo["repo_id"],
-            revision=basalt_repo.get("revision", "main"),
+            revision=basalt_repo["revision"],
             local_dir=str(models_dir),
             allow_patterns=(pack_name, "SHA256SUMS"),
             verify_sha256sums=True,

@@ -112,7 +112,7 @@ def execute_downloads(downloads: Iterable[WeightDownload], dry_run: bool = False
                 actual = sha256_file(fp)
                 if actual != expected.lower():
                     raise ValueError(f"SHA-256 mismatch for {fp}: expected {expected}, got {actual}")
-        if dl.verify_sha256sums and (dest / "SHA256SUMS").is_file():
+        if dl.verify_sha256sums:
             verify_sha256sums(dest)
     return actions
 
