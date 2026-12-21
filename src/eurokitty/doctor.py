@@ -125,7 +125,7 @@ def run_doctor(
     checks.append(
         CheckResult(
             "host_resources",
-            hw.ram_gib >= 16.0,
+            hw.ram_gib >= 14.0,
             f"{hw.os_name}/{hw.arch}, class={hw.hardware_class}, RAM={hw.ram_gib:.1f} GiB, free_disk={hw.free_disk_gib:.1f} GiB",
         )
     )

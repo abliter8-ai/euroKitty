@@ -134,15 +134,29 @@ def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:
     assert (out_view / "adapter_model.safetensors").is_symlink()
 
 
-def test_doctor_and_cli_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_doctor_and_cli_smoke(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert len(build_split_color_png()) > 32
     assert cli_main(["catalog"]) == 0
     out = capsys.readouterr().out
     assert "Phase 1 Engines" in out and "strata" in out and "hyperflare" in out
 
-    # Offline doctor on empty prefix fails gracefully
-    rep = run_doctor(str(tmp_path))
-    assert rep["passed"] is False
+    # Explicit host_resources RAM boundary checks (16 GB Linux VMs report ~15.6 GiB)
+    hw_15_6 = HardwareProfile(os_name="Linux", arch="x86_64", ram_gib=15.6, free_disk_gib=85.3)
+    monkeypatch.setattr("eurokitty.doctor.detect_hardware", lambda _p=None: hw_15_6)
+    rep_15_6 = run_doctor(str(tmp_path))
+    assert any(c["name"] == "host_resources" and c["passed"] for c in rep_15_6["checks"])
+    assert rep_15_6["passed"] is False  # Missing install-manifest.json on empty prefix
+
+    hw_8 = HardwareProfile(os_name="Linux", arch="x86_64", ram_gib=8.0, free_disk_gib=85.3)
+    monkeypatch.setattr("eurokitty.doctor.detect_hardware", lambda _p=None: hw_8)
+    rep_8 = run_doctor(str(tmp_path))
+    assert any(c["name"] == "host_resources" and not c["passed"] for c in rep_8["checks"])
+
+    monkeypatch.setattr("eurokitty.doctor.detect_hardware", lambda _p=None: _hw_for_engine("basalt"))
 
     # Write fake binary + non-dry install using dry plan structure
     fake_bin = tmp_path / "fake-llama"
