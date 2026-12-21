@@ -105,7 +105,8 @@ def test_ryzen_ai_32gb_prefers_gufo_218bpw() -> None:
     assert [r.engine for r in recs] == ["gufo", "llamacpp"]
     assert recs[0].quant == "2.18bpw"
     assert recs[0].drafter_default == "s125"
-    assert "26.5 GiB" in recs[0].reason
+    assert "26.5-28.3 GiB" in recs[0].reason
+    assert "gfx1150" in recs[0].reason
     assert p2 == []
 
 
@@ -151,6 +152,31 @@ def test_dgx_spark_recommendations() -> None:
     assert recs_32[0].vision_default is False
     assert "23.8 GiB" in recs_32[0].reason
     assert p2_32 == []
+
+    hw_win_rtx_spark = HardwareProfile(
+        os_name="Windows",
+        arch="amd64",
+        ram_gib=64.0,
+        free_disk_gib=500.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=65536, compute_cap="12.1")],
+    )
+    recs_win, p2_win = recommend(hw_win_rtx_spark)
+    assert recs_win[0].engine == "hyperflare"
+    assert recs_win[0].quant == "3.16bpw"
+    assert "ConnectX-7" in recs_win[0].notes
+    assert "lacks ConnectX-7" in recs_win[0].reason
+    assert p2_win == []
+
+    hw_win_24 = HardwareProfile(
+        os_name="Windows",
+        arch="amd64",
+        ram_gib=24.0,
+        free_disk_gib=500.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GB10", vram_mib=24576, compute_cap="12.1")],
+    )
+    recs_24, _ = recommend(hw_win_24)
+    assert recs_24[0].quant == "2.18bpw"
+    assert "24 GB RTX Spark" in recs_24[0].notes
 
 
 def test_blackwell_5070ti_16gb_recommendations() -> None:

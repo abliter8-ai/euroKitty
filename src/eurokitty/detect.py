@@ -321,19 +321,27 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
         )
     elif cls in ("strix_halo", "ryzen_ai_apu"):
         gufo_quant = "2.18bpw" if hw.ram_gib < 56.0 else "3.16bpw"
+        if cls == "ryzen_ai_apu":
+            gufo_reason = (
+                "AMD Strix Point (gfx1150 Radeon 890M): Gufo nemochonk_exl3 v0.1.2 packs weights into 64 MiB GTT "
+                "slabs so 2.18bpw + built-in 6 bpw Pixtral vision + s125 MTP fits in 26.5-28.3 GiB inside the "
+                "stock 28.7 GiB GTT pool (proven proof of concept at 205-214 tok/s prefill and 6.3-11.8 tok/s MTP code)."
+            )
+        else:
+            gufo_reason = (
+                "32 GB Ryzen AI laptops and 64 GB Strix Halo mini-PCs cannot hold 60.6-70.5 GiB "
+                "deployments without falling off a cliff onto SSD expert streaming; Gufo nemochonk_exl3 "
+                f"at {gufo_quant} (26.5 GiB at 2.18bpw / 39.7-49.2 GiB at 3.16bpw) keeps the full 95B "
+                "model, built-in 6 bpw Pixtral vision, and s125 MTP 100% RAM-resident at 46-58 tok/s "
+                "with optional 2.3 MB --lora abliteration."
+            )
         recs.append(
             Recommendation(
                 rank=1,
                 engine="gufo",
                 quant=gufo_quant,
                 drafter_default="s125",
-                reason=(
-                    "32 GB Ryzen AI laptops and 64 GB Strix Halo mini-PCs cannot hold 60.6-70.5 GiB "
-                    "deployments without falling off a cliff onto SSD expert streaming; Gufo nemochonk_exl3 "
-                    f"at {gufo_quant} (26.5 GiB at 2.18bpw / 39.7-49.2 GiB at 3.16bpw) keeps the full 95B "
-                    "model, built-in 6 bpw Pixtral vision, and s125 MTP 100% RAM-resident at 46-58 tok/s "
-                    "with optional 2.3 MB --lora abliteration."
-                ),
+                reason=gufo_reason,
             )
         )
         recs.append(
@@ -367,7 +375,23 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 )
             )
     elif cls == "dgx_spark":
+        is_windows = hw.os_name == "Windows"
+        win_note = (
+            "Windows RTX Spark laptops (24/32/64/128 GB GB10) lack ConnectX-7 (TP=1 only, no RoCE TP=2) "
+            "and require WSL2/Linux for Hyperflare/Basalt or native Windows llama.cpp."
+        )
         if 0 < hw.ram_gib < 48.0:
+            is_24g = hw.ram_gib < 26.5
+            hf_note = (
+                "24 GB RTX Spark lacks headroom for full 2.18bpw residency (~23.8 GiB weights + OS/KV); "
+                "use WSL2 text-only or GGUF with NVMe streaming."
+                if is_24g
+                else (
+                    f"{win_note} Defaults to 2.18bpw text-only (~23.8 GiB) so all 95B experts fit 32 GB."
+                    if is_windows
+                    else "32 GB GB10 unified-memory hosts default to text-only (~23.8 GiB resident) so all 95B experts stay in LPDDR5X."
+                )
+            )
             recs.append(
                 Recommendation(
                     rank=1,
@@ -375,7 +399,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     quant="2.18bpw",
                     vision_default=False,
                     drafter_default="s125",
-                    notes="32 GB GB10 unified-memory hosts default to text-only (~23.8 GiB resident) so all 95B experts stay in LPDDR5X.",
+                    notes=hf_note,
                     reason=(
                         "32 GB GB10 Spark / RTX Spark laptop (sm_121 UMA): 48-SM Hyperflare b12x 2.18bpw text-only "
                         "(~23.8 GiB resident with MXFP8 GDP + 64K draft shortlist) keeps NemoChonk 95B 100% resident without NVMe swap."
@@ -389,6 +413,7 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     quant="2.18bpw",
                     vision_default=False,
                     drafter_default="nextn-5",
+                    notes=win_note if is_windows else "",
                     reason="Single-file Basalt v8 2.18bpw pack (30.36 GiB; text-only --vision off recommended on 32 GB unified memory).",
                 )
             )
@@ -403,18 +428,26 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 )
             )
         else:
+            hf_reason = (
+                "Windows RTX Spark laptop (sm_121, 64-128 GB UMA, no CX7): 48-SM Hyperflare b12x via WSL2/Linux "
+                "fits 3.16bpw (~38 GiB) & 2.18bpw (~26 GiB) 100% resident at 55.2-60.8 tok/s c=1, 123.8-150.9 c=4, "
+                "234.8-272.2 c=16, and 1M ctx (TP=1 only; lacks ConnectX-7 for RoCE TP=2)."
+                if is_windows
+                else (
+                    "NVIDIA GB10 ($4,999 64 GB / 128 GB DGX Spark, sm_121 UMA): 48-SM Hyperflare b12x + Helios keeps "
+                    "3.16bpw (~38 GiB, 0.0104 KLD) & 2.18bpw (~26 GiB) 100% resident at 55.2-60.8 tok/s c=1, "
+                    "123.8-150.9 c=4, 234.8-272.2 c=16, 4.2-4.3K 32K prefill, and 1M ctx (scales to 104.1 c=1 / "
+                    "251.6 c=4 / 457.5 c=16 across 2x CX7 Sparks over RoCE)."
+                )
+            )
             recs.append(
                 Recommendation(
                     rank=1,
                     engine="hyperflare",
                     quant="3.16bpw",
                     drafter_default="s125",
-                    reason=(
-                        "NVIDIA GB10 (sm_121, 64-128 GB UMA): 48-SM Hyperflare b12x + Helios keeps 3.16bpw (~38 GiB, "
-                        "0.0104 KLD) & 2.18bpw (~26 GiB) 100% resident at 55.2-60.8 tok/s c=1, 123.8-150.9 c=4, "
-                        "234.8-272.2 c=16, 4.2-4.3K 32K prefill, and 1M ctx (scales to 104.1 c=1 / 251.6 c=4 / "
-                        "457.5 c=16 across 2x Sparks over CX7 RoCE)."
-                    ),
+                    notes=win_note if is_windows else "",
+                    reason=hf_reason,
                 )
             )
             recs.append(

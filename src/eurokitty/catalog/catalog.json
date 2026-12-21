@@ -71,8 +71,8 @@
       "status": "ready",
       "license": "MIT AND Apache-2.0",
       "repo_url": "https://github.com/abliter8-ai/euroKitty-Gufo-extension",
-      "pinned_commit": "aa627d6c5fd4f6b8a6846c7be06c4164593999cb",
-      "release_tag": "v0.1.1",
+      "pinned_commit": "9b919a8c6f77aa2c37d90e95a7e9d35fb31ef241",
+      "release_tag": "v0.1.2",
       "upstream_pr": "https://github.com/gufo-org/gufo-extension/pull/135",
       "min_gufo_version": "0.44.0",
       "oci_image": "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.44.0",
@@ -84,7 +84,7 @@
       "supports_vision": true,
       "supports_ablation": true,
       "ablation_mode": "peft-lora",
-      "summary": "AMD Ryzen AI & Strix Halo (32-128 GB UMA, gfx1151/gfx1150) Gufo nemochonk_exl3 extension: 100% RAM-resident EXL3 (26.5-49.2 GiB), built-in 6 bpw Pixtral vision, s125 MTP, and 2.3 MB --lora abliteration"
+      "summary": "AMD Ryzen AI & Strix Halo (32-128 GB UMA, gfx1151/gfx1150) Gufo nemochonk_exl3 extension: 100% RAM-resident EXL3 (26.5-49.2 GiB on Strix Halo, 28.3 GiB 64 MiB GTT slab Strix Point gfx1150 PoC), built-in 6 bpw Pixtral vision, s125 MTP, and 2.3 MB --lora abliteration"
     },
     "basalt": {
       "phase": 1,

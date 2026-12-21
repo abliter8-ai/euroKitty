@@ -12,7 +12,8 @@ def test_catalog_phases_match_plan() -> None:
     p2 = set(phase2_engines(cat))
     assert p1 == {"faf", "crucible", "gufo", "basalt", "hyperflare", "strata", "tensorfold", "llamacpp"}
     assert p2 == {"apple_silicon_metal"}
-    assert cat["engines"]["gufo"]["pinned_commit"] == "aa627d6c5fd4f6b8a6846c7be06c4164593999cb"
+    assert cat["engines"]["gufo"]["pinned_commit"] == "9b919a8c6f77aa2c37d90e95a7e9d35fb31ef241"
+    assert cat["engines"]["gufo"]["release_tag"] == "v0.1.2"
     hf = cat["engines"]["hyperflare"]
     assert hf["pinned_commit"] == "586daf66c025da2e818fd89202c0140b381479de"
     assert hf["flashinfer_commit"] == "b7978531301278b14baefa4898de7f1cda2152c5"
