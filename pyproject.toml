@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "euroKitty"
-version = "0.1.0"
+version = "0.1.0a1"
 description = "Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
