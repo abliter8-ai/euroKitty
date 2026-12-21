@@ -10,12 +10,12 @@
 
 **Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B with GSQ-RCO and mixed-width EXL3 weights, Pixtral vision, speculative drafters, and abliteration adapters.**
 
-<sub>Repository initialized — installer CLI is currently in design (Phase 1 covers Strix Halo, DGX Spark, consumer Blackwell dGPUs, and portable llama.cpp).</sub>
+<sub>Phase 1 live across Strix Halo (`faf`, `Crucible`), DGX Spark &amp; consumer Blackwell (`Basalt`), discrete `RTX 3090`/`4090` &amp; workstations (`Strata`, `TensorFold`), and portable `llama.cpp`.</sub>
 
 <br/>
 
 ![License](https://img.shields.io/badge/Licence-MITNC--1.0-FF093A?style=for-the-badge)
-![Status](https://img.shields.io/badge/status-initializing-FF093A?style=for-the-badge&labelColor=0D0D0D)
+![Status](https://img.shields.io/badge/Phase_1-ready-FF093A?style=for-the-badge&labelColor=0D0D0D)
 ![Model](https://img.shields.io/badge/NemoChonk_Nano-95B--A7B-FF093A?style=for-the-badge&labelColor=0D0D0D)
 ![Vision](https://img.shields.io/badge/Pixtral_Vision-included-FF093A?style=for-the-badge&labelColor=0D0D0D)
 
@@ -24,35 +24,50 @@
 ---
 
 > [!NOTE]
-> **Early repository setup:** This repository currently holds licensing, upstream license notices, and project scope while the installer CLI is built. Executable installer packages and prebuilt Basalt release artifacts are tracked for Phase 1. For manual multi-engine setup instructions and benchmarks in the meantime, see the [euroKitty Showcase](https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html) and [`abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO`](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO).
+> **Direct hardware-matched installs:** `eurokitty` detects your GPU/APU and memory topology, verifies bundled engine patches (`SHA-256`), fetches prebuilt releases or commit-pinned builds, downloads only the weights and add-ons your runtime needs from Hugging Face, and writes a ready-to-run launcher plus health check (`eurokitty doctor`).
 
 <a name="overview"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/overview-intro.png" alt="Overview" height="58">
 
-Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`95.2B` total / `6.7B` active, `1M` native context) locally at peak speed means matching your exact hardware to the right engine, fork or upstream release, quant tier, Pixtral vision weights, speculative drafter (`s125` MTP or `DFlash2`), and optional abliteration adapter (`1.03 MB` per-request sidecar or `2.3 MB` PEFT LoRA).
+Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`95.2B` total / `6.7B` active, `1M` native context) locally at peak speed means matching your exact hardware to the right engine, fork or upstream release, quant tier, Pixtral vision weights, speculative drafter (`s125` MTP or `DFlash2`), and optional abliteration adapter (`1.03 MB` per-request sidecar or paired `2.22 MiB` PEFT LoRA).
 
-`euroKitty` turns that manual multi-repo stitch-up into one guided tool:
+`euroKitty` turns that manual multi-repo stitch-up into four commands:
 
-1. **Detects local hardware** (GPU architecture, VRAM, unified/system RAM, free disk) and recommends a compatible runtime + quant tier.
-2. **Installs or configures the target engine** from prebuilt releases or containers first, with commit-pinned fork/patch builds when an engine needs unmerged patches.
-3. **Downloads verified weights and add-ons directly from Hugging Face** with SHA-256 verification — Vision (`images=on`), Drafters (`s125` MTP / `DFlash2-EXL3-8bpw`), and Abliteration adapters — then generates a ready-to-launch command and smoke test.
+1. **`eurokitty detect`** — probes NVIDIA/AMD GPUs, unified/system RAM, and free disk, then ranks Phase 1 engine + quant combinations.
+2. **`eurokitty install`** — installs or builds the target engine from prebuilt releases first (or commit-pinned SHA + verified bundled patches), pulls selected weights/vision/drafters/adapters from Hugging Face with `SHA256SUMS` checks, and generates `bin/serve.sh` (plus optional user `systemd` service).
+3. **`eurokitty serve`** — launches the server with hardware-matched flags (`--vision dynamic`, `--vision-mode gpu`, `--ablate-mode request`, `GGML_CUDA_MMQ_PREC=q8`, `NCX_EXL3_COUNTS`, etc.).
+4. **`eurokitty doctor`** — validates local files/checksums and optionally sends a live text + synthetic PNG vision smoke probe against the server.
+
+<a name="quickstart"></a>
+## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="Quickstart" height="58">
+
+```bash
+uv tool install --with hf-xet --from git+https://github.com/abliter8-ai/euroKitty.git eurokitty
+# or bootstrap with: curl -fsSL https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/install.sh | sh
+
+eurokitty detect
+eurokitty install --yes --ablate
+eurokitty serve
+eurokitty doctor --live-url http://127.0.0.1:8080
+```
 
 <a name="where-it-works"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/compatible-architecture.png" alt="Where it works" height="58">
 
-| Hardware Class | Target Engines | Weights, Vision, Drafters &amp; Adapters | Rollout |
+| Hardware Class | Target Engines | Weights, Vision, Drafters &amp; Adapters | Status |
 |---|---|---|---|
 | <img src="https://get.abliter8.ai/doc-assets/other_icons/amd.png" width="18"> **AMD Strix Halo** (`gfx1151`, 96–128 GB UMA) | **`faf`** (`Cheblan/faf` `2.1.0+`)<br>**`Crucible`** (`v0.51.4+` or `C4` fork) | [`Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf`](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf) + `vision.faf`<br>[`Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc`](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc) + base BF16 vision &amp; sidecar | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
-| <img src="https://get.abliter8.ai/doc-assets/other_icons/nvidia-cuda.png" width="18"> **NVIDIA DGX Spark** (`sm_121`, 128 GB UMA) | **`Basalt`** (`abliter8-ai/basalt`)<br>**`Hyperflare`** (`flare`) &middot; **`TensorFold`** | [`NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt) (`2.18` / `3.16 bpw`, `images=on`, `nextn=5`, `--ablate` sidecar) | ![](https://img.shields.io/badge/Phase_1_Basalt-FF093A?style=flat-square)<br>![](https://img.shields.io/badge/Phase_2_Flare%2FTF-666?style=flat-square) |
-| <img src="https://get.abliter8.ai/doc-assets/other_icons/abliter8-nvidia.png" width="18"> **Consumer Blackwell dGPUs** (`RTX 5060 Ti` / `5070 Ti` / `5080` / `5090`, 16–32 GB) | **`Basalt`** (`abliter8-ai/basalt`) | `.basalt` `2.18` / `3.16 bpw` (`16 GB+` VRAM + RAM spillover) + Pixtral vision + `--ablate` sidecar | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
-| <img src="https://get.abliter8.ai/doc-assets/other_icons/binary.png" width="18"> **Portable Fallback** (`llama.cpp` CUDA / Vulkan / CPU / ARM64) | **`llama.cpp`** | [`Mistral-NanoChonk-95B-A7B-GSQ-RCO`](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO) (`mix-d200` GGUF + `mmproj-BF16.gguf`, Blackwell `q8` MMQ precision fix) | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
-| <img src="https://get.abliter8.ai/doc-assets/other_icons/nvidia-cuda.png" width="18"> **Workstations &amp; Older/Radeon dGPUs** (`48–96 GB` Blackwell, `RTX 3090`/`4090`, Radeon) | **`Hyperflare` (`flare`)** &middot; **`TensorFold`** &middot; **`Strata`** | Direct EXL3 checkpoints (`3.16` / `3.02` / `2.18 bpw`), `DFlash2-EXL3-8bpw`, `2.3 MB` PEFT LoRAs, and dual-GPU/dual-Spark `TP=2` | ![](https://img.shields.io/badge/Phase_2-666?style=flat-square) |
+| <img src="https://get.abliter8.ai/doc-assets/other_icons/nvidia-cuda.png" width="18"> **NVIDIA DGX Spark** (`sm_121`, 128 GB UMA) &amp; **Consumer Blackwell** (`RTX 5060 Ti` / `5070 Ti` / `5080` / `5090`, 16–32 GB) | **`Basalt`** (`abliter8-ai/basalt` `d801dcab6`) | [`NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt) (`2.18` / `3.02` / `3.16 bpw`, `images=on`, `nextn=5`, `--ablate` sidecar; `107.0 / 78.1 tok/s` proven on `RTX 5070 Ti`) | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
+| <img src="https://get.abliter8.ai/doc-assets/other_icons/abliter8-nvidia.png" width="18"> **Discrete NVIDIA &amp; Radeon dGPUs** (`RTX 3090` / `4090`, Radeon ROCm) | **`Strata` EXL3 v2** (`1503ce9f` + bundled verified patches) | [`2.18bpw`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw) + `s125` MTP + `2.18bpw` PEFT LoRA + `Vision.strata` (`89.3 tok/s`, `256K` ctx, `0.62 s` GPU vision proven on `RTX 3090`) | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
+| <img src="https://get.abliter8.ai/doc-assets/other_icons/nvidia-cuda.png" width="18"> **NVIDIA Workstations (`48–96 GB` VRAM)** | **`TensorFold` CUDA** (`324472fb` + bundled EXL3 &amp; LoRA patches) | Direct EXL3 (`3.16` / `3.02` / `2.18 bpw`) + `s125` / [`DFlash2-EXL3-8bpw`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw) + paired `2.22 MiB` PEFT LoRAs | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
+| <img src="https://get.abliter8.ai/doc-assets/other_icons/binary.png" width="18"> **Portable Fallback** (CUDA / Vulkan / CPU / ARM64) | **`llama.cpp`** | [`Mistral-NanoChonk-95B-A7B-GSQ-RCO`](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO) (`mix-d200` GGUF + `mmproj-BF16.gguf`, Blackwell `q8` MMQ precision fix) | ![](https://img.shields.io/badge/Phase_1-FF093A?style=flat-square) |
+| <img src="https://get.abliter8.ai/doc-assets/other_icons/apple.png" width="18"> **Hyperflare &amp; Apple Silicon** (`b12x` / `TP=2`, Apple `Metal`) | **`Hyperflare` (`flare`)** &middot; **`TensorFold Metal`** | Blackwell `CuTe-DSL` / RoCE `TP=2` and native Apple Silicon mixed-width Metal kernels | ![](https://img.shields.io/badge/Phase_2-666?style=flat-square) |
 
 <a name="licence"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/licence.png" alt="Licence" height="58">
 
 - **This repository (`abliter8-ai/euroKitty`):** Licensed under the **MIT + NO CLAUDE License (`LicenseRef-MITNC-1.0`)** — see [`LICENSE`](LICENSE). This governs only `euroKitty`'s installer scripts, manifests, configuration templates, and documentation.
-- **Third-party engines &amp; model weights:** Not bundled here and not relicensed under `MITNC-1.0`. Engines (`MIT`, `Apache-2.0`, `AGPL-3.0`) and NemoChonk Nano weights/adapters (`Mistral 5 Ecosystem Open-Weight License`, Attribution: `2026 - Mistral`) remain under their respective upstream licenses listed in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+- **Third-party engines, patches &amp; model weights:** Engines (`MIT`, `Apache-2.0`, `AGPL-3.0`) and NemoChonk Nano weights/adapters (`Mistral 5 Ecosystem Open-Weight License`, Attribution: `2026 - Mistral`) remain under their respective upstream licenses listed in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md). Patches bundled for `MIT` / `Apache-2.0` engines remain compatible with those upstream licenses when applied.
 
 <a name="acknowledgements"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/acknowledgements.png" alt="Acknowledgements" height="58">
@@ -61,7 +76,7 @@ Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mist
 - **[`Cheblan`](https://github.com/Cheblan/faf)** — Upstream `faf` engine (`AGPL-3.0`) and `vision.faf` / `weights_speedy_ht4.faf` baseline packs.
 - **[`jaedync`](https://github.com/jaedync/crucible-strix-halo)** — Upstream `crucible-strix-halo` engine (`Apache-2.0`).
 - **[`abliter8-ai/basalt`](https://github.com/abliter8-ai/basalt)** — Native EXL3 Blackwell runtime (`MIT`).
-- **[`turboderp`](https://github.com/turboderp-org/exllamav3)** (`ExLlamaV3`), **[`ashhart`](https://github.com/ashhart/TensorFold)** (`TensorFold`), **[`NVIDIA/hyperflare-inference`](https://github.com/NVIDIA/hyperflare-inference)** &amp; **[`local-inference-lab`](https://github.com/local-inference-lab/flashinfer)** (`b12x`), **[`Niko1221/Strata`](https://github.com/Niko1221/Strata)**, and **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)**.
+- **[`turboderp`](https://github.com/turboderp-org/exllamav3)** (`ExLlamaV3`), **[`ashhart`](https://github.com/ashhart/TensorFold)** (`TensorFold`), **[`Niko1221/Strata`](https://github.com/Niko1221/Strata)** / **[`abliter8-ai/Strata`](https://github.com/abliter8-ai/Strata)**, **[`NVIDIA/hyperflare-inference`](https://github.com/NVIDIA/hyperflare-inference)** &amp; **[`local-inference-lab`](https://github.com/local-inference-lab/flashinfer)** (`b12x`), and **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)**.
 - **ISTA-DASLab** — GSQ ([arXiv:2604.18556](https://arxiv.org/abs/2604.18556)) and RCO ([arXiv:2605.00649](https://arxiv.org/abs/2605.00649)).
 - **The Shop** — [`MITNC-1.0`](https://github.com/the-shop/mitnc/blob/main/LICENSE) license text.
 

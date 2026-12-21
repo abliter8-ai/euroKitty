@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eurokitty"
+version = "0.1.0"
+description = "Multi-platform installer and configurator for Mistral 5 NemoChonk-Nano 95B-A7B"
+readme = "README.md"
+license = {text = "LicenseRef-MITNC-1.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "abliter8.ai"},
+]
+keywords = [
+    "mistral",
+    "nemochonk",
+    "exl3",
+    "gsq-rco",
+    "basalt",
+    "crucible",
+    "strata",
+    "tensorfold",
+    "llama.cpp",
+]
+dependencies = [
+    "huggingface-hub>=0.29",
+]
+
+[project.optional-dependencies]
+xet = ["hf-xet>=1.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+eurokitty = "eurokitty.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/abliter8-ai/euroKitty"
+Repository = "https://github.com/abliter8-ai/euroKitty"
+Showcase = "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+eurokitty = [
+    "catalog/*.json",
+    "patches/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

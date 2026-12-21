@@ -1,0 +1,200 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_exl3.cu b/zig/kernels/cuda/nemochonk/nc_exl3.cu
+index 5b696c7e3..f4be4d74b 100644
+--- a/zig/kernels/cuda/nemochonk/nc_exl3.cu
++++ b/zig/kernels/cuda/nemochonk/nc_exl3.cu
+@@ -423,3 +423,34 @@ extern "C" __global__ void __launch_bounds__(256) nc_xp_combine_norm_direct(
+         yr[d] = __float2bfloat16(vals[n_loc++] * inv * __bfloat162float(norm_w[d]));
+     }
+ }
++
++// IP-586. PEFT rank 3, alpha 3. Add the residual in activation space.
++extern "C" __global__ void ip586_lora_add(const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* x, __nv_bfloat16* y, int n, int k) {
++    __shared__ float accum[3][8];
++    const int tid = threadIdx.x, row = blockIdx.x;
++    float sums[3] = {};
++    for (int i = tid; i < k; i += 256) {
++        float v = __bfloat162float(x[size_t(row) * k + i]);
++        #pragma unroll
++        for (int r = 0; r < 3; ++r) sums[r] += v * __bfloat162float(a[r * k + i]);
++    }
++    #pragma unroll
++    for (int r = 0; r < 3; ++r) {
++        for (int j = 16; j; j >>= 1) sums[r] += __shfl_down_sync(0xffffffff, sums[r], j);
++        if ((tid & 31) == 0) accum[r][tid / 32] = sums[r];
++    }
++    __syncthreads();
++    if (tid < 3) {
++        float v = accum[tid][0];
++        for (int j = 1; j < 8; ++j) v += accum[tid][j];
++        accum[tid][0] = v;
++    }
++    __syncthreads();
++    for (int i = tid; i < n; i += 256) {
++        float delta = 0;
++        #pragma unroll
++        for (int r = 0; r < 3; ++r) delta += accum[r][0] * __bfloat162float(b[i * 3 + r]);
++        auto& out = y[size_t(row) * n + i];
++        out = __float2bfloat16(__bfloat162float(out) + delta);
++    }
++}
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index fae16ebfa..f607a5327 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -140,6 +140,7 @@ pub const Kernels = struct {
+     exl3_grouped_mul1: Function,
+     exl3_w1_epilogue: Function,
+     exl3_w2_epilogue: Function,
++    lora_add: Function,
+     xp_combine_norm_direct: Function,
+
+     pub fn load(gpa: std.mem.Allocator, d: *const Driver) !Kernels {
+@@ -352,6 +353,7 @@ pub const Kernels = struct {
+             .exl3_w1_rot_in = try m_exl3.function("nc_exl3_w1_rot_in"),
+             .exl3_grouped_mul1 = try m_exl3.function("nc_exl3_grouped_mul1"),
+             .exl3_w1_epilogue = try m_exl3.function("nc_exl3_w1_epilogue"),
++            .lora_add = try m_exl3.function("ip586_lora_add"),
+             .exl3_w2_epilogue = try m_exl3.function("nc_exl3_w2_epilogue"),
+             .xp_combine_norm_direct = try m_exl3.function("nc_xp_combine_norm_direct"),
+         };
+@@ -668,6 +670,18 @@ pub const Kernels = struct {
+         try launch(k.exl3_w1_epilogue, .{ .grid = .{ .x = P, .y = 4 }, .block = .{ .x = 256 } }, s, &args);
+     }
+
++    pub fn addLora(k: *const Kernels, s: Stream, pair: ?[2]Ref, x: Ref, y: Ref, rows: u32, n: u32, inner: u32) !void {
++        const ab = pair orelse return;
++        var args = Args{};
++        args.add(ab[0].ptr);
++        args.add(ab[1].ptr);
++        args.add(x.ptr);
++        args.add(y.ptr);
++        args.add(n);
++        args.add(inner);
++        try launch(k.lora_add, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
++    }
++
+     pub fn exl3W2Epilogue(k: *const Kernels, s: Stream, z: Ref, pick: Ref, w2_svh: Ref, xout: Ref, P: u32, sk: u32, experts: u32) !void {
+         var args = Args{};
+         args.add(z.ptr);
+diff --git a/zig/src/families/nemochonk/cuda/layer.zig b/zig/src/families/nemochonk/cuda/layer.zig
+index 2b124d57d..5e2914cf7 100644
+--- a/zig/src/families/nemochonk/cuda/layer.zig
++++ b/zig/src/families/nemochonk/cuda/layer.zig
+@@ -72,6 +72,7 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
+         .x_stride = c.gdpOutDim(),
+         .y_stride = H,
+     });
++    try k.addLora(s, g.wo_lora, sc.ref("gdp_y"), sc.ref("m_out"), sc.rows, H, c.gdpOutDim());
+ }
+
+ pub fn runDsa(
+@@ -175,6 +176,7 @@ pub fn runDsa(
+         .x_stride = q_dim,
+         .y_stride = H,
+     });
++    try k.addLora(s, d.wo_lora, sc.ref("dsa_y"), sc.ref("m_out"), rows, H, q_dim);
+ }
+
+ pub fn runDenseFfn(x: Ctx, s: Stream, df: *const weights.DenseFfn, rows: u32) !void {
+@@ -359,6 +361,7 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+         .x_stride = L,
+         .y_stride = H,
+     });
++    try k.addLora(s, m.up_lora, sc.ref("lat_norm"), sc.ref("f_out"), rows, H, L);
+ }
+
+ pub fn runMoeShared(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+@@ -382,6 +385,7 @@ pub fn runMoeShared(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+         .x_stride = I,
+         .y_stride = H,
+     });
++    try k.addLora(s, m.shared_lora, sc.ref("sh_act"), sc.ref("s_out"), rows, H, I);
+ }
+
+ pub fn runMoe(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+diff --git a/zig/src/families/nemochonk/cuda/weight_types.zig b/zig/src/families/nemochonk/cuda/weight_types.zig
+index 78c156f6a..64c06a12f 100644
+--- a/zig/src/families/nemochonk/cuda/weight_types.zig
++++ b/zig/src/families/nemochonk/cuda/weight_types.zig
+@@ -54,6 +54,7 @@ pub fn precomputeReadSc(v: [3]f32) [3]f32 {
+ pub const Gdp = struct {
+     qkvg_fused: DenseWeight,
+     wo: DenseWeight,
++    wo_lora: ?[2]Ref = null,
+     conv_q: Ref,
+     conv_k: Ref,
+     conv_v: Ref,
+@@ -74,6 +75,7 @@ pub const Indexer = struct {
+ pub const Dsa = struct {
+     qkv_fused: DenseWeight,
+     wo: DenseWeight,
++    wo_lora: ?[2]Ref = null,
+     indexer: ?Indexer = null,
+ };
+
+@@ -114,6 +116,8 @@ pub const Moe = struct {
+     down_proj: DenseWeight,
+     expert_norm: Ref,
+     up_proj: DenseWeight,
++    up_lora: ?[2]Ref = null,
++    shared_lora: ?[2]Ref = null,
+     shared_w1: DenseWeight,
+     shared_w2: DenseWeight,
+     table: DeviceBuffer,
+diff --git a/zig/src/families/nemochonk/cuda/weights.zig b/zig/src/families/nemochonk/cuda/weights.zig
+index 4599b121d..a9bd0b1f1 100644
+--- a/zig/src/families/nemochonk/cuda/weights.zig
++++ b/zig/src/families/nemochonk/cuda/weights.zig
+@@ -81,6 +81,18 @@ const Builder = struct {
+     f16_fixups: std.ArrayList(F16Fixup) = .empty,
+     exl3_moes: std.ArrayList(Exl3MoePlan) = .empty,
+     pending_embed: ?PendingExl3Embed = null,
++    lora_pairs: usize = 0,
++
++    fn lora(self: *Builder, shards: *const Shards, prefix: []const u8, suffix: []const u8, n: u32, k: u32) !?[2]Ref {
++        var buf: [224]u8 = undefined;
++        const key = try fmt(&buf, "base_model.model.{s}.{s}.lora_A.weight", .{ prefix, suffix });
++        const a = shards.tensors.get(key) orelse return null;
++        try a.expect(.bf16, &.{ 3, k });
++        const b = try shards.get(try fmt(&buf, "base_model.model.{s}.{s}.lora_B.weight", .{ prefix, suffix }), .bf16, &.{ n, 3 });
++        self.lora_pairs += 1;
++        return [2]Ref{ try self.rawTensor(a), try self.rawTensor(b) };
++    }
++
+
+     fn deinit(b: *Builder) void {
+         for (b.exl3_moes.items) |p| b.gpa.free(p.pairs);
+@@ -456,6 +468,7 @@ fn queueDsa(c: *const Config, prefix: []const u8, has_indexer: bool, shards: *co
+
+     dst.* = .{ .qkv_fused = undefined, .wo = undefined, .indexer = null };
+     try bld.queueLbf11(&.{wo}, q_dim, &dst.wo);
++    dst.wo_lora = try bld.lora(shards, prefix, "mixer.o_proj", H, q_dim);
+     if (has_indexer) {
+         const qin_w = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_q_input_norm.weight", .{prefix}) else try fmt(&b, "{s}.attention.indexer.q_input_norm.weight", .{prefix}), &.{H});
+         const qin_b = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_q_input_norm.bias", .{prefix}) else try fmt(&b, "{s}.attention.indexer.q_input_norm.bias", .{prefix}), &.{H});
+@@ -643,6 +656,8 @@ fn queueMoe(gpa: std.mem.Allocator, d: *const Driver, c: *const Config, prefix:
+     try bld.queueLbf11(&.{up}, L, &dst.up_proj);
+     try bld.queueLbf11(&.{sw1}, H, &dst.shared_w1);
+     try bld.queueLbf11(&.{sw2}, I, &dst.shared_w2);
++    dst.shared_lora = try bld.lora(shards, mp, "shared_w2", H, I);
++    dst.up_lora = try bld.lora(shards, mp, "routed_expert_up_proj", H, L);
+ }
+
+ fn loadAllExl3Experts(
+@@ -945,6 +960,7 @@ pub const Model = struct {
+                     };
+                     try bld.queueLbf11(&.{ wq, wk, wv, wg, wd, wb }, H, &blk.mixer.gdp.qkvg_fused);
+                     try bld.queueLbf11(&.{wo}, od, &blk.mixer.gdp.wo);
++                    blk.mixer.gdp.wo_lora = try bld.lora(shards, lp, "mixer.o_proj", H, od);
+                 },
+                 .dsa => try queueDsa(&c, lp, spec.has_indexer, shards, &bld, &blk.mixer.dsa),
+             }
+@@ -1099,6 +1115,8 @@ pub const Model = struct {
+         // Now that all dense LBF11 + embeddings + draft shortlist are in VRAM, allocate & stream EXL3 routed experts
+         // hot-first into remaining VRAM and spill any trailing cold experts to UVA pinned host RAM.
+         try loadAllExl3Experts(gpa, d, &c, shards, k, stream, &bld, h_stage, cpu_stage, &m);
++        if (bld.lora_pairs != 72 or m.mtp == null) return error.MissingAbliter8AdapterOrMtp;
++        std.log.info("IP-586: PEFT rank 3 alpha 3 active on {d} projections with embedded MTP", .{bld.lora_pairs});
+
+         var vram: u64 = m.owned.bytes;
+         for (m.exl3_vram_slabs.items) |sb| vram += sb.len;

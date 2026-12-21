@@ -1,0 +1,2975 @@
+diff --git a/zig/build/nemochonk_cuda.zig b/zig/build/nemochonk_cuda.zig
+index 8df2fe78..6d1627e3 100644
+--- a/zig/build/nemochonk_cuda.zig
++++ b/zig/build/nemochonk_cuda.zig
+@@ -23,6 +23,7 @@ pub const units = [_]Unit{
+     .{ .key = "lbf11_gemv", .src = "nc_lbf11_gemv.cu" },
+     .{ .key = "lbf11_sk", .src = "nc_lbf11_sk.cu" },
+     .{ .key = "dflash2", .src = "nc_dflash2.cu" },
++    .{ .key = "exl3", .src = "nc_exl3.cu" },
+ };
+ 
+ const headers = [_][]const u8{
+@@ -57,6 +58,8 @@ fn compileFatbin(
+     for (common_headers) |hdr| {
+         run.addFileInput(b.path(b.fmt("zig/kernels/cuda/common/{s}", .{hdr})));
+     }
++    run.addFileInput(b.path("zig/kernels/cuda/exl3_decode.cuh"));
++    run.addFileInput(b.path("zig/kernels/cuda/exl3_grouped.cuh"));
+     run.addDirectoryArg2(b.path("zig/kernels/cuda"), .{ .prefix = "-I" });
+     run.addDirectoryArg2(b.path("zig/kernels/cuda/nemochonk"), .{ .prefix = "-I" });
+     run.addArg(b.fmt("-gencode=arch=compute_{s},code=sm_{s}", .{ sm, sm }));
+diff --git a/zig/kernels/cuda/nemochonk/nc_exl3.cu b/zig/kernels/cuda/nemochonk/nc_exl3.cu
+new file mode 100644
+index 00000000..5b696c7e
+--- /dev/null
++++ b/zig/kernels/cuda/nemochonk/nc_exl3.cu
+@@ -0,0 +1,425 @@
++// NemoChonk CUDA EXL3 (mul1) kernels: load-time LBF11/embed dequantization + mixed-width grouped routed experts.
++#include <cstdint>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++
++#include "nc_common.cuh"
++#include "exl3_decode.cuh"
++#include "exl3_grouped.cuh"
++
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
++constexpr int NC_GROUPED_LOAD = tf_exl3::AHEAD;
++#else
++constexpr int NC_GROUPED_LOAD = tf_exl3::PLAIN;
++#endif
++
++// 1. Convert FP16 tensor to BF16 in-place or out-of-place at load time.
++extern "C" __global__ void __launch_bounds__(256) nc_f16_to_bf16(
++    const half* __restrict__ src,
++    __nv_bfloat16* __restrict__ dst,
++    uint32_t n) {
++    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
++    if (i < n) dst[i] = __float2bfloat16(__half2float(src[i]));
++}
++
++// 2. Load-time EXL3 mul1 dense/head dequantizer: trellis [K/16, N_total/16, 4*k2] u32 -> BF16 [N_out, K].
++template <int K2>
++__device__ __forceinline__ void dequant_linear_block(
++    const uint32_t* __restrict__ trellis,
++    const half* __restrict__ suh,
++    const half* __restrict__ svh,
++    __nv_bfloat16* __restrict__ out_nk,
++    uint32_t K,
++    uint32_t N_total,
++    uint32_t nb_off,
++    half (&sm)[128][136]) {
++    constexpr int TW = tf_exl3::tile_words<K2>();
++    constexpr int LW = tf_exl3::lane_words<K2>();
++
++    const uint32_t nb_out = blockIdx.x;
++    const uint32_t nb = nb_off + nb_out;
++    const uint32_t kb = blockIdx.y;
++    const uint32_t tiles_n = N_total >> 4;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++
++    for (int idx = warp; idx < 64; idx += 4) {
++        const int rt = idx >> 3;
++        const int ct = idx & 7;
++        const uint32_t tk = kb * 8u + static_cast<uint32_t>(rt);
++        const uint32_t tn = nb * 8u + static_cast<uint32_t>(ct);
++        const uint32_t* tptr = trellis + (static_cast<size_t>(tk) * tiles_n + tn) * TW;
++        uint32_t w[LW];
++        tf_exl3::ldg_lane_words<K2>(tptr, lane, w);
++        uint32_t b0[2], b1[2];
++        tf_exl3::decode_lane<K2, tf_exl3::CB_MUL1>(w, lane, b0, b1);
++        const half2 h00 = *reinterpret_cast<const half2*>(&b0[0]);
++        const half2 h01 = *reinterpret_cast<const half2*>(&b0[1]);
++        const half2 h10 = *reinterpret_cast<const half2*>(&b1[0]);
++        const half2 h11 = *reinterpret_cast<const half2*>(&b1[1]);
++        const half vals[8] = {
++            __low2half(h00), __high2half(h00), __low2half(h01), __high2half(h01),
++            __low2half(h10), __high2half(h10), __low2half(h11), __high2half(h11),
++        };
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            sm[rt * 16 + tf_exl3::value_row(lane, j)][ct * 16 + tf_exl3::value_col(lane, j)] = vals[j];
++        }
++    }
++    __syncthreads();
++
++    // Right-Hadamard along N (128 cols) for each of the 128 K rows.
++    for (int kl = warp; kl < 128; kl += 4) {
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = __half2float(sm[kl][4 * lane + j]);
++        tf_exl3::fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sm[kl][4 * lane + j] = __float2half_rn(v[j] * tf_exl3::HAD_SCALE);
++    }
++    __syncthreads();
++
++    // Left-Hadamard along K (128 rows) for each of the 128 N cols + suh * svh + coalesced BF16 [N_out, K] store.
++    float su[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) su[j] = __half2float(__ldg(suh + kb * 128u + 4u * lane + j));
++
++    for (int nl = warp; nl < 128; nl += 4) {
++        const float sv = __half2float(__ldg(svh + nb * 128u + nl)) * tf_exl3::HAD_SCALE;
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = __half2float(sm[4 * lane + j][nl]);
++        tf_exl3::fwht128(v, lane);
++        const float4 out4 = make_float4(
++            v[0] * su[0] * sv,
++            v[1] * su[1] * sv,
++            v[2] * su[2] * sv,
++            v[3] * su[3] * sv);
++        *reinterpret_cast<uint2*>(out_nk + static_cast<size_t>(nb_out * 128u + nl) * K + kb * 128u + 4u * lane) =
++            nc_pack_bf4(out4);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) nc_exl3_dequant_linear_bf16(
++    const uint32_t* __restrict__ trellis,
++    const half* __restrict__ suh,
++    const half* __restrict__ svh,
++    __nv_bfloat16* __restrict__ out_nk,
++    uint32_t K,
++    uint32_t N_total,
++    uint32_t nb_off,
++    uint32_t k2) {
++    __shared__ half sm[128][136];
++    switch (k2) {
++#define NC_DEQ_CASE(K2_) \
++    case K2_: dequant_linear_block<K2_>(trellis, suh, svh, out_nk, K, N_total, nb_off, sm); break;
++        NC_DEQ_CASE(2)
++        NC_DEQ_CASE(3)
++        NC_DEQ_CASE(4)
++        NC_DEQ_CASE(5)
++        NC_DEQ_CASE(6)
++        NC_DEQ_CASE(7)
++        NC_DEQ_CASE(8)
++        NC_DEQ_CASE(9)
++        NC_DEQ_CASE(10)
++        NC_DEQ_CASE(11)
++        NC_DEQ_CASE(12)
++        NC_DEQ_CASE(13)
++        NC_DEQ_CASE(14)
++        NC_DEQ_CASE(15)
++        NC_DEQ_CASE(16)
++#undef NC_DEQ_CASE
++        default: __trap();
++    }
++}
++
++// 3. Load-time EXL3 trellis-ring token embedding dequantizer (supports -eb 1..8 checkpoints like turboderp controls).
++__device__ __forceinline__ float decode_mul1_scalar(uint32_t s) {
++    const uint32_t x = s * 0x83DCD12Du;
++    const uint32_t h = __dp4a(x, 0x01010101u, 0x6400u) & 0xffffu;
++    const half val = __hfma(__ushort_as_half(static_cast<uint16_t>(h)), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
++    return __half2float(val);
++}
++
++// Grid: ((n_rows + 3) / 4, groups, 1), Block: (128, 1, 1) -> 1 warp per (row, 256-dim group).
++extern "C" __global__ void __launch_bounds__(128) nc_exl3_dequant_embed_bf16(
++    const uint16_t* __restrict__ trellis,
++    const half* __restrict__ signs,
++    __nv_bfloat16* __restrict__ out_bf16,
++    uint32_t row_off,
++    uint32_t n_rows,
++    uint32_t dim,
++    uint32_t words_per_group,
++    uint32_t K_bits) {
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const uint32_t r_out = blockIdx.x * 4u + static_cast<uint32_t>(warp);
++    if (r_out >= n_rows) return;
++    const uint32_t grp = blockIdx.y;
++    const uint32_t groups = dim >> 8;
++    const uint32_t r_glob = row_off + r_out;
++    const uint16_t* ring = trellis + (static_cast<size_t>(r_glob) * groups + grp) * words_per_group;
++    const float scale = __half2float(*reinterpret_cast<const half*>(&ring[0]));
++    const uint16_t* stream = ring + 1;
++    const uint32_t words = words_per_group - 1u;
++    const uint32_t mask = (1u << K_bits) - 1u;
++    const int taps = static_cast<int>((15u + K_bits) / K_bits);
++
++    auto read_state = [&](int pos) -> uint32_t {
++        uint32_t st = 0u;
++        for (int j = 0; j < taps; ++j) {
++            const uint32_t p = static_cast<uint32_t>((pos - j) & 255);
++            const uint32_t bit = p * K_bits;
++            const uint32_t w0 = stream[bit >> 4];
++            const uint32_t w1 = stream[((bit >> 4) + 1u) % words];
++            const uint32_t win = w0 | (w1 << 16);
++            const uint32_t sym = (win >> (bit & 15u)) & mask;
++            st |= sym << (static_cast<uint32_t>(j) * K_bits);
++        }
++        return st & 0xFFFFu;
++    };
++
++    float lo[4], hi[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        lo[j] = decode_mul1_scalar(read_state(4 * lane + j)) * scale;
++        hi[j] = decode_mul1_scalar(read_state(128 + 4 * lane + j)) * scale;
++    }
++    tf_exl3::fwht128(lo, lane);
++    tf_exl3::fwht128(hi, lane);
++
++    const half* g_signs = signs + grp * 256u;
++    float4 out_lo, out_hi;
++    float vlo[4], vhi[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float slo = __half2float(__ldg(g_signs + 4 * lane + j)) * 0.0625f;
++        const float shi = __half2float(__ldg(g_signs + 128 + 4 * lane + j)) * 0.0625f;
++        vlo[j] = (lo[j] + hi[j]) * slo;
++        vhi[j] = (lo[j] - hi[j]) * shi;
++    }
++    out_lo = make_float4(vlo[0], vlo[1], vlo[2], vlo[3]);
++    out_hi = make_float4(vhi[0], vhi[1], vhi[2], vhi[3]);
++    __nv_bfloat16* row_dst = out_bf16 + static_cast<size_t>(r_out) * dim + grp * 256u;
++    *reinterpret_cast<uint2*>(row_dst + 4 * lane) = nc_pack_bf4(out_lo);
++    *reinterpret_cast<uint2*>(row_dst + 128 + 4 * lane) = nc_pack_bf4(out_hi);
++}
++
++// 4. Routed EXL3 expert grouping: distinct experts (< E) in ID order, members row * 32 + slot, -1 padded.
++struct NcGroupArgs {
++    const int* pick;   // int32 [rows * slots]
++    int* uids;         // int32 [nexp_max]
++    int* ucount;       // int32 [1]
++    int* members;      // int32 [nexp_max, maxm]
++    int rows, slots, experts, maxm;
++};
++
++extern "C" __global__ void __launch_bounds__(1024) nc_exl3_group(const NcGroupArgs a) {
++    extern __shared__ int sh_pick[];
++    __shared__ int warp_tot[32];
++    const int n = a.rows * a.slots;
++    for (int i = threadIdx.x; i < n; i += 1024) sh_pick[i] = a.pick[i];
++    __syncthreads();
++    int cnt = 0;
++    const int e = threadIdx.x;
++    if (e < a.experts) {
++        for (int i = 0; i < n; ++i) cnt += (sh_pick[i] == e);
++    }
++    const int used = (cnt > 0) ? 1 : 0;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    int inc = used;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int v = __shfl_up_sync(0xffffffffu, inc, o);
++        if (lane >= o) inc += v;
++    }
++    if (lane == 31) warp_tot[warp] = inc;
++    __syncthreads();
++    if (warp == 0) {
++        const int v = warp_tot[lane];
++        int s = v;
++#pragma unroll
++        for (int o = 1; o < 32; o <<= 1) {
++            const int x = __shfl_up_sync(0xffffffffu, s, o);
++            if (lane >= o) s += x;
++        }
++        warp_tot[lane] = s - v;
++        if (lane == 31) a.ucount[0] = s;
++    }
++    __syncthreads();
++    if (used) {
++        const int place = warp_tot[warp] + inc - 1;
++        a.uids[place] = e;
++        int j = 0;
++        for (int i = 0; i < n && j < a.maxm; ++i) {
++            if (sh_pick[i] == e) a.members[place * a.maxm + j++] = (i / a.slots) * 32 + (i % a.slots);
++        }
++        for (; j < a.maxm; ++j) a.members[place * a.maxm + j] = -1;
++    }
++}
++
++// 5. w1 input Hadamard rotation for NemoChonk latent dim L=768 (6 warps = 192 threads/CTA, Grid = (P, 1, 1)).
++extern "C" __global__ void __launch_bounds__(192) nc_exl3_w1_rot_in(
++    const __nv_bfloat16* __restrict__ lat_in, // [rows, 768]
++    const int* __restrict__ pick,             // [P]
++    const half* __restrict__ w1_suh,          // [E, 768]
++    half* __restrict__ xh_out,                // [P, 768]
++    int slots,
++    int experts) {
++    const int p = blockIdx.x;
++    const int e = pick[p];
++    if (e < 0 || e >= experts) return;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int row = p / slots;
++    const int off = warp * 128 + 4 * lane;
++    const float4 xf = nc_load_bf16x4(lat_in + static_cast<size_t>(row) * 768u + off);
++    const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(w1_suh + static_cast<size_t>(e) * 768u + off));
++    const half* sh = reinterpret_cast<const half*>(&s2);
++    float v[4] = {
++        xf.x * __half2float(sh[0]),
++        xf.y * __half2float(sh[1]),
++        xf.z * __half2float(sh[2]),
++        xf.w * __half2float(sh[3]),
++    };
++    tf_exl3::fwht128(v, lane);
++    half ho[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) ho[j] = __float2half_rn(v[j] * tf_exl3::HAD_SCALE);
++    *reinterpret_cast<uint2*>(xh_out + static_cast<size_t>(p) * 768u + off) = *reinterpret_cast<const uint2*>(ho);
++}
++
++// 6. Mixed-width EXL3 mul1 grouped GEMM (handles arbitrary per-expert k2 in {2..16}, CUDA-Graph safe).
++extern "C" __global__ void nc_exl3_grouped_mul1(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<2, 8, 4, NC_GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++// 7. Fused w1 split-K sum -> fwht128 -> * w1_svh -> nc_clamped_relu2 -> * w2_suh -> fwht128 -> FP16 xd [P, 4096].
++// Grid: (P, 4, 1), Block: (256, 1, 1) (8 warps * 128 = 1024 cols per CTA * 4 = 4096).
++extern "C" __global__ void __launch_bounds__(256) nc_exl3_w1_epilogue(
++    const float* __restrict__ z,      // [sk, P, 4096]
++    const int* __restrict__ pick,     // [P]
++    const half* __restrict__ w1_svh,  // [E, 4096]
++    const half* __restrict__ w2_suh,  // [E, 4096]
++    half* __restrict__ xd,            // [P, 4096]
++    int P,
++    int sk,
++    int experts,
++    float clamp_scale) {
++    const int p = blockIdx.x;
++    const int e = pick[p];
++    if (e < 0 || e >= experts) return;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int blk = blockIdx.y * 8 + warp;
++    const int col = blk * 128 + 4 * lane;
++
++    float v[4] = { 0.f, 0.f, 0.f, 0.f };
++    for (int s = 0; s < sk; ++s) {
++        const float4 z4 = *reinterpret_cast<const float4*>(z + (static_cast<size_t>(s * P + p) * 4096u) + col);
++        v[0] += z4.x;
++        v[1] += z4.y;
++        v[2] += z4.z;
++        v[3] += z4.w;
++    }
++    tf_exl3::fwht128(v, lane);
++
++    const uint2 sv2 = __ldg(reinterpret_cast<const uint2*>(w1_svh + static_cast<size_t>(e) * 4096u + col));
++    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(w2_suh + static_cast<size_t>(e) * 4096u + col));
++    const half* sv = reinterpret_cast<const half*>(&sv2);
++    const half* su = reinterpret_cast<const half*>(&su2);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float pre = v[j] * tf_exl3::HAD_SCALE * __half2float(sv[j]);
++        v[j] = nc_clamped_relu2(pre, clamp_scale) * __half2float(su[j]);
++    }
++    tf_exl3::fwht128(v, lane);
++
++    half ho[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) ho[j] = __float2half_rn(v[j] * tf_exl3::HAD_SCALE);
++    *reinterpret_cast<uint2*>(xd + static_cast<size_t>(p) * 4096u + col) = *reinterpret_cast<const uint2*>(ho);
++}
++
++// 8. w2 split-K sum -> fwht128 -> * w2_svh -> BF16 xp_out [P, 768].
++// Grid: (P, 1, 1), Block: (192, 1, 1) (6 warps * 128 = 768 cols).
++extern "C" __global__ void __launch_bounds__(192) nc_exl3_w2_epilogue(
++    const float* __restrict__ z,      // [sk, P, 768]
++    const int* __restrict__ pick,     // [P]
++    const half* __restrict__ w2_svh,  // [E, 768]
++    __nv_bfloat16* __restrict__ xout, // [P, 768]
++    int P,
++    int sk,
++    int experts) {
++    const int p = blockIdx.x;
++    const int e = pick[p];
++    if (e < 0 || e >= experts) return;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int col = warp * 128 + 4 * lane;
++
++    float v[4] = { 0.f, 0.f, 0.f, 0.f };
++    for (int s = 0; s < sk; ++s) {
++        const float4 z4 = *reinterpret_cast<const float4*>(z + (static_cast<size_t>(s * P + p) * 768u) + col);
++        v[0] += z4.x;
++        v[1] += z4.y;
++        v[2] += z4.z;
++        v[3] += z4.w;
++    }
++    tf_exl3::fwht128(v, lane);
++
++    const uint2 sv2 = __ldg(reinterpret_cast<const uint2*>(w2_svh + static_cast<size_t>(e) * 768u + col));
++    const half* sv = reinterpret_cast<const half*>(&sv2);
++    const float4 out4 = make_float4(
++        v[0] * tf_exl3::HAD_SCALE * __half2float(sv[0]),
++        v[1] * tf_exl3::HAD_SCALE * __half2float(sv[1]),
++        v[2] * tf_exl3::HAD_SCALE * __half2float(sv[2]),
++        v[3] * tf_exl3::HAD_SCALE * __half2float(sv[3]));
++    *reinterpret_cast<uint2*>(xout + static_cast<size_t>(p) * 768u + col) = nc_pack_bf4(out4);
++}
++
++// 9. Multi-row direct combine + RMSNorm 768 (bit-identical to nc_xp_combine_norm_r1 for rows >= 1).
++// Grid: (rows, 1, 1), Block: (256, 1, 1).
++extern "C" __global__ void __launch_bounds__(256) nc_xp_combine_norm_direct(
++    const __nv_bfloat16* __restrict__ xout, // [rows * topk, N]
++    const float* __restrict__ tw,           // [rows * topk]
++    const __nv_bfloat16* __restrict__ norm_w,
++    __nv_bfloat16* __restrict__ ynorm,      // [rows, N]
++    uint32_t N,
++    uint32_t topk,
++    float eps) {
++    __shared__ float part[8];
++    const uint32_t r = blockIdx.x;
++    const uint32_t t = threadIdx.x;
++    const uint32_t sg = t >> 5;
++    const uint32_t lane = t & 31u;
++    float w_k[16];
++    for (uint32_t k = 0; k < topk; ++k) w_k[k] = tw[r * topk + k];
++    const __nv_bfloat16* xr = xout + static_cast<size_t>(r * topk) * N;
++
++    float vals[4];
++    float ss = 0.0f;
++    uint32_t n_loc = 0;
++    for (uint32_t d = t; d < N; d += 256u) {
++        float s = 0.0f;
++        for (uint32_t k = 0; k < topk; ++k) s = fmaf(w_k[k], __bfloat162float(xr[static_cast<size_t>(k) * N + d]), s);
++        const float v = nc_bf16_round(s);
++        vals[n_loc++] = v;
++        ss = fmaf(v, v, ss);
++    }
++    ss = nc_warp_sum(ss);
++    if (lane == 0u) part[sg] = ss;
++    __syncthreads();
++    if (sg == 0u) {
++        const float s8 = (lane < 8u) ? part[lane] : 0.0f;
++        const float tot = nc_warp_sum(s8);
++        if (lane == 0u) part[0] = rsqrtf(tot / static_cast<float>(N) + eps);
++    }
++    __syncthreads();
++    const float inv = part[0];
++    __nv_bfloat16* yr = ynorm + static_cast<size_t>(r) * N;
++    n_loc = 0;
++    for (uint32_t d = t; d < N; d += 256u) {
++        yr[d] = __float2bfloat16(vals[n_loc++] * inv * __bfloat162float(norm_w[d]));
++    }
++}
+diff --git a/zig/src/families/nemochonk/config.zig b/zig/src/families/nemochonk/config.zig
+index f01ed89c..21f2f2d3 100644
+--- a/zig/src/families/nemochonk/config.zig
++++ b/zig/src/families/nemochonk/config.zig
+@@ -97,6 +97,8 @@ pub const Config = struct {
+     // Optional MTP drafter & Pixtral vision encoder
+     mtp: ?MtpConfig = null,
+     vision: ?VisionConfig = null,
++    hf_keys: bool = false,
++    exl3_quant: bool = false,
+ 
+     // Fixed-capacity block specs (max 128 blocks covers up to 256 sublayers cleanly).
+     blocks_buf: [128]BlockSpec = undefined,
+@@ -140,11 +142,21 @@ pub const Config = struct {
+     }
+ 
+     pub fn loadFromDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
+-        const path = try std.fs.path.join(gpa, &.{ dir, "params.json" });
+-        defer gpa.free(path);
+-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024));
+-        defer gpa.free(bytes);
+-        return parse(gpa, bytes);
++        const p1 = try std.fs.path.join(gpa, &.{ dir, "params.json" });
++        defer gpa.free(p1);
++        if (std.Io.Dir.cwd().readFileAlloc(io, p1, gpa, .limited(4 * 1024 * 1024))) |bytes| {
++            defer gpa.free(bytes);
++            return parse(gpa, bytes);
++        } else |err| switch (err) {
++            error.FileNotFound => {
++                const p2 = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++                defer gpa.free(p2);
++                const bytes = try std.Io.Dir.cwd().readFileAlloc(io, p2, gpa, .limited(4 * 1024 * 1024));
++                defer gpa.free(bytes);
++                return parseAny(gpa, bytes);
++            },
++            else => return err,
++        }
+     }
+ };
+ 
+@@ -154,6 +166,17 @@ pub fn isMistralLarge5Params(bytes: []const u8) bool {
+         std.mem.indexOf(u8, bytes, "\"gdp\"") != null;
+ }
+ 
++/// True when `bytes` is a HuggingFace / ExLlamaV3 NemoChonk `config.json`.
++pub fn isHfNemochonkConfig(bytes: []const u8) bool {
++    return std.mem.indexOf(u8, bytes, "\"hybrid_layer_pattern\"") != null and
++        (std.mem.indexOf(u8, bytes, "\"nemochonk\"") != null or std.mem.indexOf(u8, bytes, "\"nemochonk_text\"") != null);
++}
++
++pub fn parseAny(a: std.mem.Allocator, bytes: []const u8) !Config {
++    if (isMistralLarge5Params(bytes)) return parse(a, bytes);
++    return parseHf(a, bytes);
++}
++
+ fn getInt(obj: std.json.ObjectMap, key: []const u8, default: u32) !u32 {
+     const v = obj.get(key) orelse return default;
+     if (v != .integer or v.integer < 0) return error.BadNemochonkConfig;
+@@ -378,6 +401,123 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
+     return c;
+ }
+ 
++pub fn parseHf(a: std.mem.Allocator, bytes: []const u8) !Config {
++    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
++    defer parsed.deinit();
++    if (parsed.value != .object) return error.BadNemochonkConfig;
++    const root = parsed.value.object;
++    const tc = if (root.get("text_config")) |tv| (if (tv == .object) tv.object else return error.BadNemochonkConfig) else root;
++
++    var c = Config{};
++    c.hf_keys = true;
++    if (root.get("quantization_config")) |qv| if (qv == .object) {
++        if (qv.object.get("quant_method")) |qm| if (qm == .string and std.mem.eql(u8, qm.string, "exl3")) {
++            c.exl3_quant = true;
++        };
++    };
++
++    c.hidden = try getInt(tc, "hidden_size", try getInt(root, "hidden_size", c.hidden));
++    c.head_dim = try getInt(tc, "head_dim", c.head_dim);
++    c.dense_inter = try getInt(tc, "intermediate_size", c.dense_inter);
++    c.attn_heads = try getInt(tc, "num_attention_heads", c.attn_heads);
++    c.kv_heads = try getInt(tc, "num_key_value_heads", c.kv_heads);
++    c.norm_eps = try getFloat(tc, "rms_norm_eps", c.norm_eps);
++    c.vocab = try getInt(tc, "vocab_size", try getInt(root, "vocab_size", c.vocab));
++    c.max_pos = try getInt(tc, "max_position_embeddings", try getInt(root, "max_position_embeddings", c.max_pos));
++    c.clamp_scale = try getFloat(tc, "squared_relu_tanh_clamp_scale", c.clamp_scale);
++    c.unemb_fp32 = try getBool(tc, "unemb_logits_in_fp32", c.unemb_fp32);
++
++    const pat_val = tc.get("hybrid_layer_pattern") orelse return error.BadNemochonkConfig;
++    if (pat_val != .string) return error.BadNemochonkConfig;
++    const pattern = pat_val.string;
++    c.sublayers = @intCast(pattern.len);
++
++    c.gdp_heads = try getInt(tc, "gdp_n_qk_heads", c.gdp_heads);
++    const nv = try getInt(tc, "gdp_n_v_heads", c.gdp_heads);
++    if (nv != c.gdp_heads) return error.BadNemochonkConfig;
++    c.gdp_qk_dim = try getInt(tc, "gdp_qk_head_dim", c.gdp_qk_dim);
++    c.gdp_v_dim = try getInt(tc, "gdp_v_head_dim", c.gdp_v_dim);
++    c.gdp_conv = try getInt(tc, "gdp_conv_kernel_size", c.gdp_conv);
++    c.gdp_householder = try getInt(tc, "gdp_num_householder", c.gdp_householder);
++    c.gdp_decay_lower_bound = try getFloat(tc, "gdp_decay_lower_bound", c.gdp_decay_lower_bound);
++
++    c.num_residuals = try getInt(tc, "wide_residual_num_streams", c.num_residuals);
++    c.max_forget = try getFloat(tc, "wide_residual_max_forget", c.max_forget);
++
++    c.experts = try getInt(tc, "moe_num_experts", c.experts);
++    c.topk = try getInt(tc, "moe_num_experts_per_tok", c.topk);
++    c.routed_scale = try getFloat(tc, "moe_routed_scale", c.routed_scale);
++    c.moe_inter = try getInt(tc, "moe_expert_hidden_dim", c.moe_inter);
++    c.shared_experts = try getInt(tc, "moe_num_shared_experts", c.shared_experts);
++    c.latent = try getInt(tc, "moe_expert_latent_dim", c.latent);
++    c.shortcut_moe = try getBool(tc, "moe_shortcut_pos1", c.shortcut_moe);
++    if (tc.get("moe_router_bias_space")) |rbv| if (rbv == .string) {
++        c.router_bias_on_logits = std.mem.eql(u8, rbv.string, "logit");
++    };
++
++    c.dsa_topk = try getInt(tc, "dsa_topk", c.dsa_topk);
++    c.ix_heads = try getInt(tc, "dsa_n_heads", c.ix_heads);
++    c.ix_dim = try getInt(tc, "dsa_head_dim", c.ix_dim);
++    c.ix_norm_eps = try getFloat(tc, "dsa_norm_eps", c.ix_norm_eps);
++
++    const mtp_layers = try getInt(tc, "mtp_num_hidden_layers", try getInt(root, "mtp_num_hidden_layers", 0));
++    if (mtp_layers > 0) {
++        var mc = MtpConfig{};
++        mc.n_layers = mtp_layers;
++        mc.depth = try getInt(tc, "mtp_depth", mc.depth);
++        mc.is_moe = try getBool(tc, "mtp_is_moe", mc.is_moe);
++        mc.shortcut_moe = try getBool(tc, "mtp_shortcut_moe", true);
++        mc.dsa_topk = try getInt(tc, "mtp_dsa_topk", c.dsa_topk);
++        mc.dsa_n_heads = try getInt(tc, "mtp_dsa_n_heads", c.ix_heads);
++        mc.dsa_head_dim = try getInt(tc, "mtp_dsa_head_dim", c.ix_dim);
++        mc.dsa_norm_eps = try getFloat(tc, "mtp_dsa_norm_eps", c.ix_norm_eps);
++        c.mtp = mc;
++    }
++
++    var nb: u32 = 0;
++    var n_gdp: u32 = 0;
++    var n_dsa: u32 = 0;
++    var n_moe: u32 = 0;
++    var n_dense: u32 = 0;
++    for (pattern, 0..) |ch, idx| {
++        const sub: u32 = @intCast(idx);
++        switch (ch) {
++            'M' => {
++                if (nb >= c.blocks_buf.len) return error.BadNemochonkConfig;
++                c.blocks_buf[nb] = .{ .block_idx = nb, .mixer = .gdp, .mixer_sub = sub, .ffn = .none, .ffn_sub = 0, .gdp_idx = n_gdp };
++                nb += 1;
++                n_gdp += 1;
++            },
++            '*' => {
++                if (nb >= c.blocks_buf.len) return error.BadNemochonkConfig;
++                c.blocks_buf[nb] = .{ .block_idx = nb, .mixer = .dsa, .mixer_sub = sub, .ffn = .none, .ffn_sub = 0, .has_indexer = true, .use_sparse = true, .dsa_idx = n_dsa };
++                nb += 1;
++                n_dsa += 1;
++            },
++            '-' => {
++                if (nb == 0 or c.blocks_buf[nb - 1].ffn != .none) return error.BadNemochonkConfig;
++                c.blocks_buf[nb - 1].ffn = .dense;
++                c.blocks_buf[nb - 1].ffn_sub = sub;
++                n_dense += 1;
++            },
++            'E' => {
++                if (nb == 0 or c.blocks_buf[nb - 1].ffn != .none) return error.BadNemochonkConfig;
++                c.blocks_buf[nb - 1].ffn = .moe;
++                c.blocks_buf[nb - 1].ffn_sub = c.blocks_buf[nb - 1].mixer_sub;
++                c.blocks_buf[nb - 1].moe_idx = n_moe;
++                n_moe += 1;
++            },
++            else => return error.BadNemochonkConfig,
++        }
++    }
++    c.num_blocks = nb;
++    c.num_gdp = n_gdp;
++    c.num_dsa = n_dsa;
++    c.num_moe = n_moe;
++    c.num_dense_ffn = n_dense;
++    return c;
++}
++
+ test "parse NemoChonk-Nano-95B pattern" {
+     const sample =
+         \\{
+diff --git a/zig/src/families/nemochonk/cuda/dflash2_weights.zig b/zig/src/families/nemochonk/cuda/dflash2_weights.zig
+index eed690ed..ab4a9352 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2_weights.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2_weights.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const builtin = @import("builtin");
+ const cuda = @import("cuda");
+ const st = @import("core").safetensors;
++const exl3_fmt = @import("core").exl3_format;
+ const nc_cfg = @import("../config.zig");
+ const cfg = @import("dflash2_config.zig");
+ const kernels = @import("kernels.zig");
+@@ -25,10 +26,26 @@ const Entry = struct {
+     shard: u32,
+     offset: u64,
+     bytes: usize,
++    dtype: st.DType,
+     shape: [3]u32,
+     rank: u8,
+ };
+ 
++const Exl3Entry = struct {
++    trellis: Entry,
++    suh: Entry,
++    svh: Entry,
++    su_packed: bool,
++    sv_packed: bool,
++    k2: u32,
++    N_out: u32,
++};
++
++const LinearEntry = union(enum) {
++    raw: Entry,
++    exl3: Exl3Entry,
++};
++
+ pub const ConvWeights = struct {
+     base: Ref,
+     proj: DenseWeight,
+@@ -120,11 +137,16 @@ fn openShards(a: std.mem.Allocator, io: std.Io, dir: []const u8) !struct { fds:
+         const data_off: u64 = 8 + hlen;
+         const hdr = try st.parseHeader(a, hbytes, std.math.maxInt(usize) - @as(usize, @intCast(data_off)));
+         for (hdr.keys(), hdr.values()) |key, val| {
+-            if (val.rank > 3 or val.dtype != .bf16) continue;
++            if (val.rank > 3) continue;
++            switch (val.dtype) {
++                .bf16, .f16, .i16 => {},
++                else => continue,
++            }
+             var e = Entry{
+                 .shard = @intCast(si),
+                 .offset = data_off + val.begin,
+                 .bytes = val.end - val.begin,
++                .dtype = val.dtype,
+                 .shape = .{ 1, 1, 1 },
+                 .rank = val.rank,
+             };
+@@ -157,7 +179,65 @@ fn layerFind(map: *const std.StringHashMapUnmanaged(Entry), i: usize, suffix: []
+     return find(map, name, shape);
+ }
+ 
+-fn uploadRaw(d: *const Driver, s: Stream, owned: *wt.Owned, fds: []const c_int, e: Entry, stage: []u8) !Ref {
++fn findLinear(map: *const std.StringHashMapUnmanaged(Entry), prefix: []const u8, N: u32, K: u32) !LinearEntry {
++    var b0: [192]u8 = undefined;
++    var b1: [192]u8 = undefined;
++    const w0 = try std.fmt.bufPrint(&b0, "{s}.weight", .{prefix});
++    const w1 = try std.fmt.bufPrint(&b1, "model.{s}.weight", .{prefix});
++    if (map.get(w0) orelse map.get(w1)) |e| {
++        if (e.rank != 2 or e.shape[0] != N or e.shape[1] != K or (e.dtype != .bf16 and e.dtype != .f16)) {
++            std.log.err("nemochonk_cuda dflash2: bad raw linear {s}", .{prefix});
++            return error.TensorShape;
++        }
++        return .{ .raw = e };
++    }
++
++    var bt0: [192]u8 = undefined;
++    var bt1: [192]u8 = undefined;
++    const t0 = try std.fmt.bufPrint(&bt0, "{s}.trellis", .{prefix});
++    const t1 = try std.fmt.bufPrint(&bt1, "model.{s}.trellis", .{prefix});
++    const use_model_pfx = (map.get(t0) == null and map.get(t1) != null);
++    const tr = (if (use_model_pfx) map.get(t1) else map.get(t0)) orelse {
++        std.log.err("nemochonk_cuda dflash2: missing weight/trellis for {s}", .{prefix});
++        return error.MissingTensor;
++    };
++    if (tr.rank != 3 or tr.dtype != .i16 or tr.shape[0] != (K >> 4) or tr.shape[1] != (N >> 4) or (tr.shape[2] % 8) != 0) {
++        std.log.err("nemochonk_cuda dflash2: bad trellis shape for {s}: {any}", .{ prefix, tr.shape });
++        return error.TensorShape;
++    }
++    const k2: u32 = tr.shape[2] >> 3;
++
++    var bsu: [192]u8 = undefined;
++    var bsv: [192]u8 = undefined;
++    const eff_pfx = if (use_model_pfx) try std.fmt.bufPrint(&b0, "model.{s}", .{prefix}) else prefix;
++    var su_packed = false;
++    const suh = map.get(try std.fmt.bufPrint(&bsu, "{s}.suh", .{eff_pfx})) orelse blk: {
++        su_packed = true;
++        break :blk map.get(try std.fmt.bufPrint(&bsu, "{s}.su", .{eff_pfx})) orelse return error.MissingTensor;
++    };
++    var sv_packed = false;
++    const svh = map.get(try std.fmt.bufPrint(&bsv, "{s}.svh", .{eff_pfx})) orelse blk: {
++        sv_packed = true;
++        break :blk map.get(try std.fmt.bufPrint(&bsv, "{s}.sv", .{eff_pfx})) orelse return error.MissingTensor;
++    };
++    return .{ .exl3 = .{
++        .trellis = tr,
++        .suh = suh,
++        .svh = svh,
++        .su_packed = su_packed,
++        .sv_packed = sv_packed,
++        .k2 = k2,
++        .N_out = N,
++    } };
++}
++
++fn layerFindLinear(map: *const std.StringHashMapUnmanaged(Entry), i: usize, suffix_no_weight: []const u8, N: u32, K: u32) !LinearEntry {
++    var b: [160]u8 = undefined;
++    const name = try std.fmt.bufPrint(&b, "layers.{d}.{s}", .{ i, suffix_no_weight });
++    return findLinear(map, name, N, K);
++}
++
++fn uploadRaw(d: *const Driver, s: Stream, k: *const kernels.Kernels, owned: *wt.Owned, fds: []const c_int, e: Entry, stage: []u8) !Ref {
+     const sl = try owned.allocSlice(e.bytes);
+     var done: usize = 0;
+     while (done < e.bytes) {
+@@ -167,6 +247,10 @@ fn uploadRaw(d: *const Driver, s: Stream, owned: *wt.Owned, fds: []const c_int,
+         try s.synchronize();
+         done += chunk;
+     }
++    if (e.dtype == .f16) {
++        try k.f16ToBf16(s, .{ .ptr = sl.ptr }, .{ .ptr = sl.ptr }, @intCast(e.bytes / 2));
++        try s.synchronize();
++    }
+     return .{ .ptr = sl.ptr };
+ }
+ 
+@@ -176,27 +260,96 @@ fn packLbf11(
+     owned: *wt.Owned,
+     ps: *lbf11.PackStage,
+     fds: []const c_int,
+-    items: []const Entry,
++    items: []const LinearEntry,
+     N: u32,
+     K: u32,
+     d_stage: cuda.DeviceBuffer,
++    d_exl3: cuda.DeviceBuffer,
+     h_stage: []u8,
++    sign_stage: []u8,
+ ) !DenseWeight {
+-    var dst_off: usize = 0;
+-    for (items) |e| {
+-        var done: usize = 0;
+-        while (done < e.bytes) {
+-            const chunk = @min(h_stage.len, e.bytes - done);
+-            try preadAll(fds[e.shard], e.offset + done, h_stage[0..chunk]);
+-            try d.check(d.api.cuMemcpyHtoDAsync_v2(d_stage.ptr + dst_off + done, h_stage.ptr, chunk, s.handle), "cuMemcpyHtoDAsync");
+-            try s.synchronize();
+-            done += chunk;
++    var row_off: u32 = 0;
++    for (items) |item| {
++        const dst_off: usize = @as(usize, row_off) * K * 2;
++        const dst_ref = Ref{ .ptr = d_stage.ptr + dst_off };
++        switch (item) {
++            .raw => |e| {
++                var done: usize = 0;
++                while (done < e.bytes) {
++                    const chunk = @min(h_stage.len, e.bytes - done);
++                    try preadAll(fds[e.shard], e.offset + done, h_stage[0..chunk]);
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(dst_ref.ptr + done, h_stage.ptr, chunk, s.handle), "cuMemcpyHtoDAsync");
++                    try s.synchronize();
++                    done += chunk;
++                }
++                if (e.dtype == .f16) {
++                    try ps.k.f16ToBf16(s, dst_ref, dst_ref, e.shape[0] * K);
++                    try s.synchronize();
++                }
++                row_off += e.shape[0];
++            },
++            .exl3 => |ex| {
++                const t_aligned = (ex.trellis.bytes + 255) & ~@as(usize, 255);
++                const su_aligned = (@as(usize, K) * 2 + 255) & ~@as(usize, 255);
++                const p_trellis = d_exl3.ptr;
++                const p_suh = p_trellis + t_aligned;
++                const p_svh = p_suh + su_aligned;
++
++                var done: usize = 0;
++                while (done < ex.trellis.bytes) {
++                    const chunk = @min(h_stage.len, ex.trellis.bytes - done);
++                    try preadAll(fds[ex.trellis.shard], ex.trellis.offset + done, h_stage[0..chunk]);
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(p_trellis + done, h_stage.ptr, chunk, s.handle), "cuMemcpyHtoDAsync");
++                    try s.synchronize();
++                    done += chunk;
++                }
++
++                const su_bytes: usize = @as(usize, K) * 2;
++                try preadAll(fds[ex.suh.shard], ex.suh.offset, h_stage[0..ex.suh.bytes]);
++                if (ex.su_packed) {
++                    const words = std.mem.bytesAsSlice(i16, @as([]align(2) u8, @alignCast(h_stage[0..ex.suh.bytes])));
++                    const out_f16 = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(sign_stage[0..su_bytes])));
++                    exl3_fmt.unpackSigns(words, out_f16);
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(p_suh, sign_stage.ptr, su_bytes, s.handle), "cuMemcpyHtoDAsync");
++                } else {
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(p_suh, h_stage.ptr, su_bytes, s.handle), "cuMemcpyHtoDAsync");
++                }
++                try s.synchronize();
++
++                const sv_bytes: usize = @as(usize, ex.N_out) * 2;
++                try preadAll(fds[ex.svh.shard], ex.svh.offset, h_stage[0..ex.svh.bytes]);
++                if (ex.sv_packed) {
++                    const words = std.mem.bytesAsSlice(i16, @as([]align(2) u8, @alignCast(h_stage[0..ex.svh.bytes])));
++                    const out_f16 = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(sign_stage[0..sv_bytes])));
++                    exl3_fmt.unpackSigns(words, out_f16);
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(p_svh, sign_stage.ptr, sv_bytes, s.handle), "cuMemcpyHtoDAsync");
++                } else {
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(p_svh, h_stage.ptr, sv_bytes, s.handle), "cuMemcpyHtoDAsync");
++                }
++                try s.synchronize();
++
++                try ps.k.exl3DequantLinearBf16(
++                    s,
++                    .{ .ptr = p_trellis },
++                    .{ .ptr = p_suh },
++                    .{ .ptr = p_svh },
++                    dst_ref,
++                    K,
++                    ex.N_out,
++                    ex.N_out,
++                    0,
++                    ex.k2,
++                );
++                try s.synchronize();
++                row_off += ex.N_out;
++            },
+         }
+-        dst_off += e.bytes;
+     }
++    std.debug.assert(row_off == N);
++    const dst_bytes: usize = @as(usize, N) * K * 2;
+     if (K % 256 != 0) {
+-        const sl = try owned.allocSlice(dst_off);
+-        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.ptr, d_stage.ptr, dst_off, s.handle), "cuMemcpyDtoDAsync");
++        const sl = try owned.allocSlice(dst_bytes);
++        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.ptr, d_stage.ptr, dst_bytes, s.handle), "cuMemcpyDtoDAsync");
+         try s.synchronize();
+         return .{ .bf16 = .{ .w = .{ .ptr = sl.ptr }, .N = N, .K = K } };
+     }
+@@ -236,40 +389,44 @@ pub fn load(
+     defer ps.deinit();
+     var d_stage = try cuda.DeviceBuffer.alloc(d, max_w_bytes);
+     defer d_stage.free();
+-    const h_stage = try gpa.alloc(u8, 64 * 1024 * 1024);
++    var d_exl3 = try cuda.DeviceBuffer.alloc(d, max_w_bytes + 512 * 1024);
++    defer d_exl3.free();
++    const h_stage = try gpa.alignedAlloc(u8, .@"16", 64 * 1024 * 1024);
+     defer gpa.free(h_stage);
++    const sign_stage = try gpa.alignedAlloc(u8, .@"16", 256 * 1024);
++    defer gpa.free(sign_stage);
+ 
+     const mp = &sh.map;
+-    out.weights.fc = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try find(mp, "fc.weight", &.{ h, c.tapWidth() })}, h, c.tapWidth(), d_stage, h_stage);
+-    out.weights.hidden_norm = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "hidden_norm.weight", &.{h}), h_stage);
+-    out.weights.norm = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "norm.weight", &.{h}), h_stage);
+-    out.weights.hproj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try find(mp, "candidate_selector.hidden_projection.weight", &.{ c.rank, h })}, c.rank, h, d_stage, h_stage);
+-    out.weights.pred_cb = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "candidate_selector.predecessor_codebook", &.{ c.vocab, c.rank }), h_stage);
+-    out.weights.succ_cb = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "candidate_selector.successor_codebook", &.{ c.vocab, c.rank }), h_stage);
++    out.weights.fc = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try findLinear(mp, "fc", h, c.tapWidth())}, h, c.tapWidth(), d_stage, d_exl3, h_stage, sign_stage);
++    out.weights.hidden_norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try find(mp, "hidden_norm.weight", &.{h}), h_stage);
++    out.weights.norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try find(mp, "norm.weight", &.{h}), h_stage);
++    out.weights.hproj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try findLinear(mp, "candidate_selector.hidden_projection", c.rank, h)}, c.rank, h, d_stage, d_exl3, h_stage, sign_stage);
++    out.weights.pred_cb = try uploadRaw(d, s, k, &out.owned, sh.fds, try find(mp, "candidate_selector.predecessor_codebook", &.{ c.vocab, c.rank }), h_stage);
++    out.weights.succ_cb = try uploadRaw(d, s, k, &out.owned, sh.fds, try find(mp, "candidate_selector.successor_codebook", &.{ c.vocab, c.rank }), h_stage);
+ 
+     for (0..c.layers) |i| {
+-        const q = try layerFind(mp, i, "self_attn.q_proj.weight", &.{ qw, h });
+-        const kt = try layerFind(mp, i, "self_attn.k_proj.weight", &.{ kvw, h });
+-        const vt = try layerFind(mp, i, "self_attn.v_proj.weight", &.{ kvw, h });
+-        const gate = try layerFind(mp, i, "mlp.gate_proj.weight", &.{ c.ffn, h });
+-        const up = try layerFind(mp, i, "mlp.up_proj.weight", &.{ c.ffn, h });
++        const q = try layerFindLinear(mp, i, "self_attn.q_proj", qw, h);
++        const kt = try layerFindLinear(mp, i, "self_attn.k_proj", kvw, h);
++        const vt = try layerFindLinear(mp, i, "self_attn.v_proj", kvw, h);
++        const gate = try layerFindLinear(mp, i, "mlp.gate_proj", c.ffn, h);
++        const up = try layerFindLinear(mp, i, "mlp.up_proj", c.ffn, h);
+         out.weights.layers[i] = .{
+-            .in_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "input_layernorm.weight", &.{h}), h_stage),
+-            .post_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "post_attention_layernorm.weight", &.{h}), h_stage),
+-            .q_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.q_norm.weight", &.{cfg.head_dim}), h_stage),
+-            .k_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.k_norm.weight", &.{cfg.head_dim}), h_stage),
+-            .qkv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ q, kt, vt }, qw + 2 * kvw, h, d_stage, h_stage),
+-            .kv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ kt, vt }, 2 * kvw, h, d_stage, h_stage),
+-            .o_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "self_attn.o_proj.weight", &.{ h, qw })}, h, qw, d_stage, h_stage),
+-            .gate_up_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ gate, up }, 2 * c.ffn, h, d_stage, h_stage),
+-            .down_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp.down_proj.weight", &.{ h, c.ffn })}, h, c.ffn, d_stage, h_stage),
++            .in_norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "input_layernorm.weight", &.{h}), h_stage),
++            .post_norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "post_attention_layernorm.weight", &.{h}), h_stage),
++            .q_norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.q_norm.weight", &.{cfg.head_dim}), h_stage),
++            .k_norm = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.k_norm.weight", &.{cfg.head_dim}), h_stage),
++            .qkv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ q, kt, vt }, qw + 2 * kvw, h, d_stage, d_exl3, h_stage, sign_stage),
++            .kv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ kt, vt }, 2 * kvw, h, d_stage, d_exl3, h_stage, sign_stage),
++            .o_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFindLinear(mp, i, "self_attn.o_proj", h, qw)}, h, qw, d_stage, d_exl3, h_stage, sign_stage),
++            .gate_up_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ gate, up }, 2 * c.ffn, h, d_stage, d_exl3, h_stage, sign_stage),
++            .down_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFindLinear(mp, i, "mlp.down_proj", h, c.ffn)}, h, c.ffn, d_stage, d_exl3, h_stage, sign_stage),
+             .attn_conv = .{
+-                .base = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "attention_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
+-                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "attention_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage),
++                .base = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "attention_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
++                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFindLinear(mp, i, "attention_conv.kernel_projection", c.dyn(), h)}, c.dyn(), h, d_stage, d_exl3, h_stage, sign_stage),
+             },
+             .mlp_conv = .{
+-                .base = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "mlp_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
+-                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage),
++                .base = try uploadRaw(d, s, k, &out.owned, sh.fds, try layerFind(mp, i, "mlp_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
++                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFindLinear(mp, i, "mlp_conv.kernel_projection", c.dyn(), h)}, c.dyn(), h, d_stage, d_exl3, h_stage, sign_stage),
+             },
+         };
+     }
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index 0ce62a07..0c70c4c6 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -258,3 +258,38 @@ pub const XpArgs = extern struct {
+     rows: u32,
+     clamp_scale: f32,
+ };
++
++pub const Exl3GroupArgs = extern struct {
++    pick: u64,
++    uids: u64,
++    ucount: u64,
++    members: u64,
++    rows: i32,
++    slots: i32,
++    experts: i32,
++    maxm: i32,
++};
++
++pub const Exl3GroupedArgs = extern struct {
++    x0: u64,
++    x1: u64,
++    tp0: u64,
++    tp1: u64,
++    k2_0: u64,
++    k2_1: u64,
++    uids: u64,
++    ucount: u64,
++    members: u64,
++    z: u64,
++    k: i32,
++    n: i32,
++    p: i32,
++    sk: i32,
++    maxm: i32,
++    slots: i32,
++    nexp_max: i32,
++    mats: i32,
++    ns: i32,
++    standard: i32,
++    skip: i32,
++};
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index fdaad7d6..fae16ebf 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -40,6 +40,8 @@ pub const ExpertPtrs = kt.ExpertPtrs;
+ pub const PlanArgs = kt.PlanArgs;
+ pub const PlanBucketArgs = kt.PlanBucketArgs;
+ pub const XpArgs = kt.XpArgs;
++pub const Exl3GroupArgs = kt.Exl3GroupArgs;
++pub const Exl3GroupedArgs = kt.Exl3GroupedArgs;
+ pub const GemvSet = kt.GemvSet;
+ pub const Lbf11GemvSet = kt.Lbf11GemvSet;
+ 
+@@ -53,7 +55,7 @@ fn loadAlignedModule(gpa: std.mem.Allocator, d: *const Driver, raw: []const u8)
+ 
+ pub const Kernels = struct {
+     gpa: std.mem.Allocator,
+-    mods: [16]Module,
++    mods: [17]Module,
+     cublas: ?*cublas_mod.Cublas = null,
+     df2: df2_k.Funcs,
+ 
+@@ -130,6 +132,16 @@ pub const Kernels = struct {
+     xp_combine_norm: Function,
+     xp_lut_selftest: Function,
+ 
++    f16_to_bf16: Function,
++    exl3_dequant_linear_bf16: Function,
++    exl3_dequant_embed_bf16: Function,
++    exl3_group: Function,
++    exl3_w1_rot_in: Function,
++    exl3_grouped_mul1: Function,
++    exl3_w1_epilogue: Function,
++    exl3_w2_epilogue: Function,
++    xp_combine_norm_direct: Function,
++
+     pub fn load(gpa: std.mem.Allocator, d: *const Driver) !Kernels {
+         if (!opts.with_kernels) return error.KernelsNotEmbedded;
+         const blobs = [_][]const u8{
+@@ -149,8 +161,9 @@ pub const Kernels = struct {
+             @embedFile("nemochonk_fatbin_lbf11_gemv"),
+             @embedFile("nemochonk_fatbin_lbf11_sk"),
+             @embedFile("nemochonk_fatbin_dflash2"),
++            @embedFile("nemochonk_fatbin_exl3"),
+         };
+-        var mods: [16]Module = undefined;
++        var mods: [17]Module = undefined;
+         var loaded: usize = 0;
+         errdefer for (mods[0..loaded]) |*m| m.unload();
+         for (blobs, 0..) |b, i| {
+@@ -184,6 +197,7 @@ pub const Kernels = struct {
+         const m_lg = mods[13];
+         const m_sk = mods[14];
+         const m_df2 = mods[15];
++        const m_exl3 = mods[16];
+         return .{
+             .gpa = gpa,
+             .mods = mods,
+@@ -331,6 +345,15 @@ pub const Kernels = struct {
+             .xp_w2_mma64 = try m_xp_mma.function("nc_xp_w2_mma64"),
+             .xp_combine_norm = try m_xp_mma.function("nc_xp_combine_norm"),
+             .xp_lut_selftest = try m_xp_mma.function("nc_xp_lut_selftest"),
++            .f16_to_bf16 = try m_exl3.function("nc_f16_to_bf16"),
++            .exl3_dequant_linear_bf16 = try m_exl3.function("nc_exl3_dequant_linear_bf16"),
++            .exl3_dequant_embed_bf16 = try m_exl3.function("nc_exl3_dequant_embed_bf16"),
++            .exl3_group = try m_exl3.function("nc_exl3_group"),
++            .exl3_w1_rot_in = try m_exl3.function("nc_exl3_w1_rot_in"),
++            .exl3_grouped_mul1 = try m_exl3.function("nc_exl3_grouped_mul1"),
++            .exl3_w1_epilogue = try m_exl3.function("nc_exl3_w1_epilogue"),
++            .exl3_w2_epilogue = try m_exl3.function("nc_exl3_w2_epilogue"),
++            .xp_combine_norm_direct = try m_exl3.function("nc_xp_combine_norm_direct"),
+         };
+     }
+ 
+@@ -571,4 +594,101 @@ pub const Kernels = struct {
+         args.add(@as(u32, @intFromBool(has_ix)));
+         try launch(k.dsa_compact_path, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &args);
+     }
++
++    pub fn f16ToBf16(k: *const Kernels, s: Stream, src: Ref, dst: Ref, n: u32) !void {
++        if (n == 0) return;
++        var args = Args{};
++        args.add(src.ptr);
++        args.add(dst.ptr);
++        args.add(n);
++        try launch(k.f16_to_bf16, .{ .grid = .{ .x = (n + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
++    }
++
++    pub fn exl3DequantLinearBf16(k: *const Kernels, s: Stream, trellis: Ref, suh: Ref, svh: Ref, out_nk: Ref, K: u32, N_out: u32, N_total: u32, nb_off: u32, k2: u32) !void {
++        var args = Args{};
++        args.add(trellis.ptr);
++        args.add(suh.ptr);
++        args.add(svh.ptr);
++        args.add(out_nk.ptr);
++        args.add(K);
++        args.add(N_total);
++        args.add(nb_off);
++        args.add(k2);
++        try launch(k.exl3_dequant_linear_bf16, .{ .grid = .{ .x = N_out >> 7, .y = K >> 7 }, .block = .{ .x = 128 } }, s, &args);
++    }
++
++    pub fn exl3DequantEmbedBf16(k: *const Kernels, s: Stream, trellis: Ref, signs: Ref, out_bf16: Ref, row_off: u32, n_rows: u32, dim: u32, words_per_group: u32, K_bits: u32) !void {
++        var args = Args{};
++        args.add(trellis.ptr);
++        args.add(signs.ptr);
++        args.add(out_bf16.ptr);
++        args.add(row_off);
++        args.add(n_rows);
++        args.add(dim);
++        args.add(words_per_group);
++        args.add(K_bits);
++        try launch(k.exl3_dequant_embed_bf16, .{ .grid = .{ .x = (n_rows + 3) / 4, .y = dim >> 8 }, .block = .{ .x = 128 } }, s, &args);
++    }
++
++    pub fn exl3Group(k: *const Kernels, s: Stream, ga: Exl3GroupArgs) !void {
++        var args = Args{};
++        args.add(ga);
++        const sh_bytes: u32 = @intCast(ga.rows * ga.slots * 4);
++        try launch(k.exl3_group, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 }, .shared = sh_bytes }, s, &args);
++    }
++
++    pub fn exl3W1RotIn(k: *const Kernels, s: Stream, lat_in: Ref, pick: Ref, w1_suh: Ref, xh_out: Ref, P: u32, slots: u32, experts: u32) !void {
++        var args = Args{};
++        args.add(lat_in.ptr);
++        args.add(pick.ptr);
++        args.add(w1_suh.ptr);
++        args.add(xh_out.ptr);
++        args.add(@as(i32, @intCast(slots)));
++        args.add(@as(i32, @intCast(experts)));
++        try launch(k.exl3_w1_rot_in, .{ .grid = .{ .x = P }, .block = .{ .x = 192 } }, s, &args);
++    }
++
++    pub fn exl3GroupedMul1(k: *const Kernels, s: Stream, ga: Exl3GroupedArgs, grid: cuda.abi.Dim3) !void {
++        var args = Args{};
++        args.add(ga);
++        try launch(k.exl3_grouped_mul1, .{ .grid = grid, .block = .{ .x = 128 } }, s, &args);
++    }
++
++    pub fn exl3W1Epilogue(k: *const Kernels, s: Stream, z: Ref, pick: Ref, w1_svh: Ref, w2_suh: Ref, xd: Ref, P: u32, sk: u32, experts: u32, clamp_scale: f32) !void {
++        var args = Args{};
++        args.add(z.ptr);
++        args.add(pick.ptr);
++        args.add(w1_svh.ptr);
++        args.add(w2_suh.ptr);
++        args.add(xd.ptr);
++        args.add(@as(i32, @intCast(P)));
++        args.add(@as(i32, @intCast(sk)));
++        args.add(@as(i32, @intCast(experts)));
++        args.add(clamp_scale);
++        try launch(k.exl3_w1_epilogue, .{ .grid = .{ .x = P, .y = 4 }, .block = .{ .x = 256 } }, s, &args);
++    }
++
++    pub fn exl3W2Epilogue(k: *const Kernels, s: Stream, z: Ref, pick: Ref, w2_svh: Ref, xout: Ref, P: u32, sk: u32, experts: u32) !void {
++        var args = Args{};
++        args.add(z.ptr);
++        args.add(pick.ptr);
++        args.add(w2_svh.ptr);
++        args.add(xout.ptr);
++        args.add(@as(i32, @intCast(P)));
++        args.add(@as(i32, @intCast(sk)));
++        args.add(@as(i32, @intCast(experts)));
++        try launch(k.exl3_w2_epilogue, .{ .grid = .{ .x = P }, .block = .{ .x = 192 } }, s, &args);
++    }
++
++    pub fn xpCombineNormDirect(k: *const Kernels, s: Stream, xout: Ref, tw: Ref, norm_w: Ref, ynorm: Ref, rows: u32, N: u32, topk: u32, eps: f32) !void {
++        var args = Args{};
++        args.add(xout.ptr);
++        args.add(tw.ptr);
++        args.add(norm_w.ptr);
++        args.add(ynorm.ptr);
++        args.add(N);
++        args.add(topk);
++        args.add(eps);
++        try launch(k.xp_combine_norm_direct, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
++    }
+ };
+diff --git a/zig/src/families/nemochonk/cuda/layer.zig b/zig/src/families/nemochonk/cuda/layer.zig
+index 2ce7deb9..2b124d57 100644
+--- a/zig/src/families/nemochonk/cuda/layer.zig
++++ b/zig/src/families/nemochonk/cuda/layer.zig
+@@ -219,7 +219,92 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+         .routed_scale = c.routed_scale,
+     });
+ 
+-    if (rows == 1) {
++    if (m.exl3) |em| {
++        var r0: u32 = 0;
++        while (r0 < rows) {
++            const sub_r: u32 = @min(@as(u32, 256), rows - r0);
++            const P: u32 = sub_r * c.topk;
++            const nexp_max: u32 = @min(c.experts, P);
++            const maxm: u32 = sub_r;
++            const tiles_m: u32 = (maxm + 15) / 16;
++            const sk_w1: u32 = if (sub_r <= 4) 3 else 1;
++            const sk_w2: u32 = if (sub_r <= 4) 4 else if (sub_r <= 16) 2 else 1;
++
++            const tids_sub = sc.ref("tids").at(@as(usize, r0) * c.topk * 4);
++            const tw_sub = sc.ref("tw").at(@as(usize, r0) * c.topk * 4);
++            const lat_in_sub = sc.ref("lat_in").at(@as(usize, r0) * L * 2);
++            const lat_norm_sub = sc.ref("lat_norm").at(@as(usize, r0) * L * 2);
++            const uids = sc.ref("slots");
++            const ucount = sc.ref("nslots");
++            const members = sc.ref("exl3_members");
++            const z = sc.ref("exl3_z");
++            const xh_w1 = sc.ref("xp_out");
++            const xd = sc.ref("xp_act");
++            const xp_out = sc.ref("xp_out");
++
++            try k.exl3Group(s, .{
++                .pick = tids_sub.ptr,
++                .uids = uids.ptr,
++                .ucount = ucount.ptr,
++                .members = members.ptr,
++                .rows = @intCast(sub_r),
++                .slots = @intCast(c.topk),
++                .experts = @intCast(c.experts),
++                .maxm = @intCast(maxm),
++            });
++            try k.exl3W1RotIn(s, lat_in_sub, tids_sub, em.w1_suh, xh_w1, P, c.topk, c.experts);
++            try k.exl3GroupedMul1(s, .{
++                .x0 = xh_w1.ptr,
++                .x1 = xh_w1.ptr,
++                .tp0 = em.w1_tp.ptr,
++                .tp1 = em.w1_tp.ptr,
++                .k2_0 = em.w1_k2.ptr,
++                .k2_1 = em.w1_k2.ptr,
++                .uids = uids.ptr,
++                .ucount = ucount.ptr,
++                .members = members.ptr,
++                .z = z.ptr,
++                .k = @intCast(L),
++                .n = @intCast(I),
++                .p = @intCast(P),
++                .sk = @intCast(sk_w1),
++                .maxm = @intCast(maxm),
++                .slots = @intCast(c.topk),
++                .nexp_max = @intCast(nexp_max),
++                .mats = 1,
++                .ns = @intCast(I >> 4),
++                .standard = 0,
++                .skip = -1,
++            }, .{ .x = nexp_max, .y = I >> 7, .z = tiles_m * sk_w1 });
++            try k.exl3W1Epilogue(s, z, tids_sub, em.w1_svh, em.w2_suh, xd, P, sk_w1, c.experts, c.clamp_scale);
++            try k.exl3GroupedMul1(s, .{
++                .x0 = xd.ptr,
++                .x1 = xd.ptr,
++                .tp0 = em.w2_tp.ptr,
++                .tp1 = em.w2_tp.ptr,
++                .k2_0 = em.w2_k2.ptr,
++                .k2_1 = em.w2_k2.ptr,
++                .uids = uids.ptr,
++                .ucount = ucount.ptr,
++                .members = members.ptr,
++                .z = z.ptr,
++                .k = @intCast(I),
++                .n = @intCast(L),
++                .p = @intCast(P),
++                .sk = @intCast(sk_w2),
++                .maxm = @intCast(maxm),
++                .slots = @intCast(c.topk),
++                .nexp_max = @intCast(nexp_max),
++                .mats = 1,
++                .ns = @intCast(L >> 4),
++                .standard = 0,
++                .skip = -1,
++            }, .{ .x = nexp_max, .y = L >> 7, .z = tiles_m * sk_w2 });
++            try k.exl3W2Epilogue(s, z, tids_sub, em.w2_svh, xp_out, P, sk_w2, c.experts);
++            try k.xpCombineNormDirect(s, xp_out, tw_sub, m.expert_norm, lat_norm_sub, sub_r, L, c.topk, c.norm_eps);
++            r0 += sub_r;
++        }
++    } else if (rows == 1) {
+         const up_args = kernels.XpArgs{ .K = L, .N = I, .topk = c.topk, .rows = 1, .clamp_scale = c.clamp_scale };
+         const dn_args = kernels.XpArgs{ .K = I, .N = L, .topk = c.topk, .rows = 1, .clamp_scale = 0.0 };
+         try k.xpW1R1(s, sc.ref("lat_in"), Ref.fromBuf(m.table), sc.ref("tids"), sc.ref("xp_act"), up_args);
+diff --git a/zig/src/families/nemochonk/cuda/round.zig b/zig/src/families/nemochonk/cuda/round.zig
+index 9e9e811d..317616fd 100644
+--- a/zig/src/families/nemochonk/cuda/round.zig
++++ b/zig/src/families/nemochonk/cuda/round.zig
+@@ -88,7 +88,7 @@ pub const Scratch = struct {
+     total_bytes: u64 = 0,
+ 
+     // WDDM-safe slabs (<= 384 MiB each) owning all device scratch buffers.
+-    slabs: [8]DeviceBuffer = undefined,
++    slabs: [10]DeviceBuffer = undefined,
+     n_slabs: usize = 0,
+     ids: DeviceBuffer,
+     gseg: DeviceBuffer,
+@@ -133,6 +133,8 @@ pub const Scratch = struct {
+     xp_out: DeviceBuffer,
+     lat_norm: DeviceBuffer,
+     sh_act: DeviceBuffer,
++    exl3_members: DeviceBuffer,
++    exl3_z: DeviceBuffer,
+ 
+     mtp_sync_ids: DeviceBuffer,
+     mtp_cat: DeviceBuffer,
+@@ -236,6 +238,8 @@ pub const Scratch = struct {
+             .{ "xp_out", P * c.latent * 2 },
+             .{ "lat_norm", R * c.latent * 2 },
+             .{ "sh_act", R * c.moe_inter * 2 },
++            .{ "exl3_members", @as(usize, c.experts) * 256 * 4 },
++            .{ "exl3_z", @as(usize, 256 * c.topk) * c.moe_inter * 4 },
+             .{ "mtp_sync_ids", R * 4 },
+             .{ "mtp_cat", R * 2 * H * 2 },
+             .{ "mtp_res", R * H * 2 },
+@@ -253,7 +257,7 @@ pub const Scratch = struct {
+         };
+         @setEvalBranchQuota(20000);
+         const max_slab: usize = 384 * 1024 * 1024;
+-        var slab_sizes: [8]usize = @splat(0);
++        var slab_sizes: [10]usize = @splat(0);
+         var buf_slab: [dev_specs.len]usize = undefined;
+         var buf_off: [dev_specs.len]usize = undefined;
+         var n_slabs: usize = 1;
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index c64ff2fb..78254419 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -10,8 +10,9 @@ const GiB: f64 = 1024.0 * 1024.0 * 1024.0;
+ 
+ pub const backends: []const []const u8 = &.{"cuda"};
+ pub const families: []const api.Family = &.{
+-    .{ .model_type = "mistral_large5", .formats = &.{ "mxfp4", "mxfp8", "bf16" } },
+-    .{ .model_type = "nemochonk", .formats = &.{ "mxfp4", "mxfp8", "bf16" } },
++    .{ .model_type = "mistral_large5", .formats = &.{ "mxfp4", "mxfp8", "bf16", "exl3" } },
++    .{ .model_type = "nemochonk", .formats = &.{ "mxfp4", "mxfp8", "bf16", "exl3" } },
++    .{ .model_type = "nemochonk_text", .formats = &.{ "mxfp4", "mxfp8", "bf16", "exl3" } },
+ };
+ pub const serves: []const []const u8 = &.{ "--context", "--parallel", "--prompt-cache-gib", "--checkpoint-slots", "--no-drafts", "--drafter" };
+ 
+diff --git a/zig/src/families/nemochonk/cuda/shards.zig b/zig/src/families/nemochonk/cuda/shards.zig
+index 2cbff12a..a26b1c3c 100644
+--- a/zig/src/families/nemochonk/cuda/shards.zig
++++ b/zig/src/families/nemochonk/cuda/shards.zig
+@@ -16,13 +16,16 @@ const POSIX_FADV_DONTNEED: c_int = 4;
+ 
+ pub const DType = enum {
+     bf16,
++    f16,
+     f32,
++    i16,
++    i32,
+     u8,
+ 
+     pub fn size(d: DType) usize {
+         return switch (d) {
+-            .bf16 => 2,
+-            .f32 => 4,
++            .bf16, .f16, .i16 => 2,
++            .f32, .i32 => 4,
+             .u8 => 1,
+         };
+     }
+@@ -56,6 +59,10 @@ fn isTextTensor(name: []const u8) bool {
+     if (std.mem.startsWith(u8, name, "pre_mm_projector_norm.")) return false;
+     if (std.mem.startsWith(u8, name, "vision_language_adapter.")) return false;
+     if (std.mem.startsWith(u8, name, "mm_embeddings.")) return false;
++    if (std.mem.startsWith(u8, name, "model.vision_tower.")) return false;
++    if (std.mem.startsWith(u8, name, "model.multi_modal_projector.")) return false;
++    if (std.mem.startsWith(u8, name, "vision_tower.")) return false;
++    if (std.mem.startsWith(u8, name, "multi_modal_projector.")) return false;
+     return true;
+ }
+ 
+@@ -82,9 +89,19 @@ pub const Shards = struct {
+         const a = s.arena.allocator();
+         s.dir = try a.dupe(u8, dir);
+ 
+-        const cfg_path = try std.fs.path.join(a, &.{ dir, "params.json" });
+-        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(16 << 20));
+-        s.cfg = try config.parse(a, cfg_text);
++        s.cfg = blk: {
++            const p1 = try std.fs.path.join(a, &.{ dir, "params.json" });
++            if (std.Io.Dir.cwd().readFileAlloc(io, p1, a, .limited(16 << 20))) |cfg_text| {
++                break :blk try config.parse(a, cfg_text);
++            } else |err| switch (err) {
++                error.FileNotFound => {
++                    const p2 = try std.fs.path.join(a, &.{ dir, "config.json" });
++                    const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, p2, a, .limited(16 << 20));
++                    break :blk try config.parseAny(a, cfg_text);
++                },
++                else => return err,
++            }
++        };
+ 
+         const index_text = blk: {
+             const p1 = try std.fs.path.join(a, &.{ dir, "consolidated.safetensors.index.json" });
+@@ -101,6 +118,7 @@ pub const Shards = struct {
+         const map = try st.index.weightMap(parsed);
+ 
+         var file_of = std.StringHashMapUnmanaged(u32){};
++        var shard_names = std.ArrayList([]const u8).empty;
+         for (map.keys(), map.values()) |name, value| {
+             if (!isTextTensor(name)) continue;
+             const fname = value.string;
+@@ -109,6 +127,7 @@ pub const Shards = struct {
+                 gop.value_ptr.* = @intCast(s.files.items.len);
+                 const full_z = try std.fs.path.joinZ(a, &.{ dir, fname });
+                 try s.files.append(a, .{ .path = full_z });
++                try shard_names.append(a, fname);
+             }
+         }
+ 
+@@ -136,10 +155,15 @@ pub const Shards = struct {
+             const header = try st.parseHeader(a, hdr_buf, @intCast(f.file_size - data_off));
+             for (header.keys(), header.values()) |key, value| {
+                 if (!isTextTensor(key)) continue;
++                const mapped_file = map.get(key) orelse continue;
++                if (mapped_file != .string or !std.mem.eql(u8, mapped_file.string, shard_names.items[shard_idx])) continue;
+                 if (value.rank > 3) continue;
+                 const dt: DType = switch (value.dtype) {
+                     .bf16 => .bf16,
++                    .f16 => .f16,
+                     .f32 => .f32,
++                    .i16 => .i16,
++                    .i32 => .i32,
+                     .u8 => .u8,
+                     else => continue,
+                 };
+@@ -159,6 +183,13 @@ pub const Shards = struct {
+                 slot.value_ptr.* = loc;
+             }
+         }
++        if (s.tensors.contains("lm_head.trellis") or s.tensors.contains("model.language_model.layers.0.mixer.q_proj.trellis")) {
++            s.cfg.exl3_quant = true;
++            s.cfg.hf_keys = true;
++        }
++        if (s.cfg.mtp == null and (s.tensors.contains("mtp.fc.trellis") or s.tensors.contains("mtp.fc.weight"))) {
++            s.cfg.mtp = .{ .n_layers = 1, .depth = 3, .is_moe = true, .shortcut_moe = true, .dsa_topk = s.cfg.dsa_topk, .dsa_n_heads = s.cfg.ix_heads, .dsa_head_dim = s.cfg.ix_dim, .dsa_norm_eps = s.cfg.ix_norm_eps };
++        }
+         return s;
+     }
+ 
+diff --git a/zig/src/families/nemochonk/cuda/weight_types.zig b/zig/src/families/nemochonk/cuda/weight_types.zig
+index 06bcc6dd..78c156f6 100644
+--- a/zig/src/families/nemochonk/cuda/weight_types.zig
++++ b/zig/src/families/nemochonk/cuda/weight_types.zig
+@@ -82,6 +82,28 @@ pub const DenseFfn = struct {
+     w2: DenseWeight,
+ };
+ 
++pub const Exl3Moe = struct {
++    w1_suh: Ref,
++    w1_svh: Ref,
++    w2_suh: Ref,
++    w2_svh: Ref,
++    w1_tp: Ref,
++    w2_tp: Ref,
++    w1_k2: Ref,
++    w2_k2: Ref,
++    vram_slabs: std.ArrayList(DeviceBuffer) = .empty,
++    host_slabs: std.ArrayList(cuda.HostBuffer) = .empty,
++    vram_bytes: u64 = 0,
++    host_bytes: u64 = 0,
++
++    pub fn deinit(em: *Exl3Moe, gpa: std.mem.Allocator) void {
++        for (em.vram_slabs.items) |*b| b.free();
++        em.vram_slabs.deinit(gpa);
++        for (em.host_slabs.items) |*h| h.free();
++        em.host_slabs.deinit(gpa);
++    }
++};
++
+ pub const Moe = struct {
+     shortcut_read_logit: ?Ref = null,
+     shortcut_rd: [3]f32 = .{ 0, 0, 0 },
+@@ -97,6 +119,7 @@ pub const Moe = struct {
+     table: DeviceBuffer,
+     experts_lo: DeviceBuffer,
+     experts_hi: DeviceBuffer,
++    exl3: ?Exl3Moe = null,
+ };
+ 
+ pub const Block = struct {
+@@ -185,16 +208,50 @@ pub const Owned = struct {
+     }
+ };
+ 
++pub const Exl3LinearLoc = struct {
++    trellis: TensorLoc,
++    suh: TensorLoc,
++    svh: TensorLoc,
++    su_packed: bool = false,
++    sv_packed: bool = false,
++    K: u32,
++    N_out: u32,
++    N_total: u32,
++    nb_off: u32 = 0,
++    k2: u32,
++};
++
++pub const PackItem = union(enum) {
++    raw: TensorLoc, // .bf16 or .f16 [N, K]
++    exl3: Exl3LinearLoc,
++
++    pub fn firstLoc(self: PackItem) TensorLoc {
++        return switch (self) {
++            .raw => |r| r,
++            .exl3 => |e| e.trellis,
++        };
++    }
++
++    pub fn rows(self: PackItem) u32 {
++        return switch (self) {
++            .raw => |r| r.shape[0],
++            .exl3 => |e| e.N_out,
++        };
++    }
++};
++
+ pub const PackJob = struct {
+-    items: [6]TensorLoc = undefined,
++    items: [6]PackItem = undefined,
+     n_items: u8 = 0,
+     N: u32,
+     K: u32,
+     dst: *DenseWeight,
+ 
+     pub fn lessThan(_: void, a: PackJob, b: PackJob) bool {
+-        if (a.items[0].shard != b.items[0].shard) return a.items[0].shard < b.items[0].shard;
+-        return a.items[0].offset < b.items[0].offset;
++        const la = a.items[0].firstLoc();
++        const lb = b.items[0].firstLoc();
++        if (la.shard != lb.shard) return la.shard < lb.shard;
++        return la.offset < lb.offset;
+     }
+ };
+ 
+@@ -202,6 +259,7 @@ pub const LoadJob = struct {
+     loc: TensorLoc,
+     dst_ptr: cuda.abi.DevicePtr,
+     buf_base: cuda.abi.DevicePtr,
++    f16_to_bf16_elems: u32 = 0,
+ 
+     pub fn lessThan(_: void, a: LoadJob, b: LoadJob) bool {
+         if (a.loc.shard != b.loc.shard) return a.loc.shard < b.loc.shard;
+diff --git a/zig/src/families/nemochonk/cuda/weights.zig b/zig/src/families/nemochonk/cuda/weights.zig
+index c5619a48..4599b121 100644
+--- a/zig/src/families/nemochonk/cuda/weights.zig
++++ b/zig/src/families/nemochonk/cuda/weights.zig
+@@ -1,4 +1,4 @@
+-// Streaming exact-precision weight loader: native OCP MXFP4 experts + bit-exact LBF11 dense/head + ASCII_32K draft.
++// Streaming exact-precision & mixed-width EXL3 weight loader: LBF11 dense/head + UTF8_64K/ASCII_32K draft + MXFP4/EXL3 experts.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const config = @import("../config.zig");
+@@ -6,6 +6,11 @@ const kernels = @import("kernels.zig");
+ const shards_mod = @import("shards.zig");
+ const wt = @import("weight_types.zig");
+ const lbf11_mod = @import("weights_lbf11.zig");
++const exl3_fmt = @import("core").exl3_format;
++
++const c_stdlib = struct {
++    extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
++};
+ 
+ const Driver = cuda.Driver;
+ const Stream = cuda.Stream;
+@@ -30,6 +35,42 @@ pub const Mtp = wt.Mtp;
+ pub const Owned = wt.Owned;
+ const LoadJob = wt.LoadJob;
+ const PackJob = wt.PackJob;
++const PackItem = wt.PackItem;
++
++const PendingExl3Embed = struct {
++    trellis: TensorLoc,
++    signs: TensorLoc,
++    lo_ptr: cuda.abi.DevicePtr,
++    hi_ptr: cuda.abi.DevicePtr,
++    vocab: u32,
++    v_half: u32,
++    dim: u32,
++};
++
++const Exl3ExpertPairLoc = struct {
++    w1_trellis: TensorLoc,
++    w2_trellis: TensorLoc,
++    w1_k2: i32,
++    w2_k2: i32,
++};
++
++const Exl3MoePlan = struct {
++    dst: *Moe,
++    w1_suh: Ref,
++    w1_svh: Ref,
++    w2_suh: Ref,
++    w2_svh: Ref,
++    w1_tp: Ref,
++    w2_tp: Ref,
++    w1_k2: Ref,
++    w2_k2: Ref,
++    pairs: []Exl3ExpertPairLoc,
++};
++
++const F16Fixup = struct {
++    ptr: cuda.abi.DevicePtr,
++    n: u32,
++};
+ 
+ const Builder = struct {
+     gpa: std.mem.Allocator,
+@@ -37,15 +78,23 @@ const Builder = struct {
+     owned: *Owned,
+     jobs: std.ArrayList(LoadJob) = .empty,
+     pack_jobs: std.ArrayList(PackJob) = .empty,
++    f16_fixups: std.ArrayList(F16Fixup) = .empty,
++    exl3_moes: std.ArrayList(Exl3MoePlan) = .empty,
++    pending_embed: ?PendingExl3Embed = null,
+ 
+     fn deinit(b: *Builder) void {
++        for (b.exl3_moes.items) |p| b.gpa.free(p.pairs);
++        b.exl3_moes.deinit(b.gpa);
++        b.f16_fixups.deinit(b.gpa);
+         b.pack_jobs.deinit(b.gpa);
+         b.jobs.deinit(b.gpa);
+     }
+ 
+     fn rawTensor(b: *Builder, loc: TensorLoc) !Ref {
+         const sl = try b.owned.allocSlice(loc.bytes);
+-        try b.jobs.append(b.gpa, .{ .loc = loc, .dst_ptr = sl.ptr, .buf_base = sl.buf_base });
++        const f16_elems: u32 = if (loc.dtype == .f16) @intCast(loc.bytes / 2) else 0;
++        try b.jobs.append(b.gpa, .{ .loc = loc, .dst_ptr = sl.ptr, .buf_base = sl.buf_base, .f16_to_bf16_elems = f16_elems });
++        if (f16_elems > 0) try b.f16_fixups.append(b.gpa, .{ .ptr = sl.ptr, .n = f16_elems });
+         return .{ .ptr = sl.ptr };
+     }
+ 
+@@ -53,20 +102,32 @@ const Builder = struct {
+         try b.jobs.append(b.gpa, .{ .loc = loc, .dst_ptr = dst_ptr, .buf_base = buf_base });
+     }
+ 
+-    fn queueLbf11(b: *Builder, items: []const TensorLoc, K: u32, dst: *DenseWeight) !void {
++    fn rawBf16Into(b: *Builder, loc: TensorLoc, dst_ptr: cuda.abi.DevicePtr, buf_base: cuda.abi.DevicePtr) !void {
++        const f16_elems: u32 = if (loc.dtype == .f16) @intCast(loc.bytes / 2) else 0;
++        try b.jobs.append(b.gpa, .{ .loc = loc, .dst_ptr = dst_ptr, .buf_base = buf_base, .f16_to_bf16_elems = f16_elems });
++        if (f16_elems > 0) try b.f16_fixups.append(b.gpa, .{ .ptr = dst_ptr, .n = f16_elems });
++    }
++
++    fn queueLbf11(b: *Builder, items: []const PackItem, K: u32, dst: *DenseWeight) !void {
+         var total_N: u32 = 0;
+-        for (items) |it| total_N += it.shape[0];
+-        if (K % 256 != 0 or @as(u64, total_N) * K < 65536) {
++        var any_exl3 = false;
++        for (items) |it| {
++            total_N += it.rows();
++            if (it == .exl3) any_exl3 = true;
++        }
++        if (!any_exl3 and (K % 256 != 0 or @as(u64, total_N) * K < 65536)) {
+             const row_bytes: usize = @as(usize, K) * 2;
+             const sl = try b.owned.allocSlice(@as(usize, total_N) * row_bytes);
+             var off: usize = 0;
+             for (items) |it| {
+-                try b.rawInto(it, sl.ptr + off, sl.buf_base);
+-                off += @as(usize, it.shape[0]) * row_bytes;
++                const r = it.raw;
++                try b.rawBf16Into(r, sl.ptr + off, sl.buf_base);
++                off += @as(usize, r.shape[0]) * row_bytes;
+             }
+             dst.* = .{ .bf16 = .{ .w = .{ .ptr = sl.ptr }, .N = total_N, .K = K } };
+             return;
+         }
++        std.debug.assert(K % 256 == 0);
+         var pj = PackJob{ .N = total_N, .K = K, .dst = dst };
+         pj.n_items = @intCast(items.len);
+         for (items, 0..) |it, i| pj.items[i] = it;
+@@ -116,88 +177,128 @@ const Builder = struct {
+         for (0..n_threads) |i| if (!ws[i].ok) return error.ShardReadFailed;
+     }
+ 
+-    fn executeRaw(b: *Builder, shards: *const Shards, stream: Stream, h_stage: HostBuffer, cpu_stage: []u8) !void {
+-        if (b.jobs.items.len == 0) return;
+-        std.sort.block(LoadJob, b.jobs.items, {}, LoadJob.lessThan);
+-        const stage_cap = @min(h_stage.bytes.len, cpu_stage.len);
+-        var cur_shard: ?u32 = null;
+-        var bytes_since_drop: u64 = 0;
+-        const drop_interval: u64 = 512 * 1024 * 1024;
+-        var batch = std.ArrayList(BatchJob).empty;
+-        defer batch.deinit(b.gpa);
+-
+-        var ji: usize = 0;
+-        while (ji < b.jobs.items.len) {
+-            const first = b.jobs.items[ji];
+-            if (cur_shard) |prev| if (prev != first.loc.shard) {
+-                try stream.synchronize();
+-                shards.dropShardCache(prev);
+-                bytes_since_drop = 0;
+-                std.log.info("nemochonk_cuda: finished raw shard {d} (dropped page cache)", .{prev + 1});
+-            };
+-            cur_shard = first.loc.shard;
++    fn executeRaw(b: *Builder, shards: *const Shards, k: *const kernels.Kernels, stream: Stream, h_stage: HostBuffer, cpu_stage: []u8) !void {
++        if (b.jobs.items.len > 0) {
++            std.sort.block(LoadJob, b.jobs.items, {}, LoadJob.lessThan);
++            const stage_cap = @min(h_stage.bytes.len, cpu_stage.len);
++            var cur_shard: ?u32 = null;
++            var bytes_since_drop: u64 = 0;
++            const drop_interval: u64 = 512 * 1024 * 1024;
++            var batch = std.ArrayList(BatchJob).empty;
++            defer batch.deinit(b.gpa);
+ 
+-            if (first.loc.bytes > stage_cap) {
+-                var done: usize = 0;
+-                while (done < first.loc.bytes) {
+-                    const chunk = @min(stage_cap, first.loc.bytes - done);
+-                    try shards.readRange(first.loc.shard, first.loc.offset + done, cpu_stage[0..chunk]);
++            var ji: usize = 0;
++            while (ji < b.jobs.items.len) {
++                const first = b.jobs.items[ji];
++                if (cur_shard) |prev| if (prev != first.loc.shard) {
+                     try stream.synchronize();
+-                    @memcpy(h_stage.bytes[0..chunk], cpu_stage[0..chunk]);
+-                    try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(first.dst_ptr + done, h_stage.bytes.ptr, chunk, stream.handle), "cuMemcpyHtoDAsync");
+-                    done += chunk;
+-                }
+-                bytes_since_drop += first.loc.bytes;
+-                if (bytes_since_drop >= drop_interval) {
+-                    shards.dropShardUpTo(first.loc.shard, first.loc.offset + first.loc.bytes);
++                    shards.dropShardCache(prev);
+                     bytes_since_drop = 0;
++                    std.log.info("nemochonk_cuda: finished raw shard {d} (dropped page cache)", .{prev + 1});
++                };
++                cur_shard = first.loc.shard;
++
++                if (first.loc.bytes > stage_cap) {
++                    var done: usize = 0;
++                    while (done < first.loc.bytes) {
++                        const chunk = @min(stage_cap, first.loc.bytes - done);
++                        try shards.readRange(first.loc.shard, first.loc.offset + done, cpu_stage[0..chunk]);
++                        try stream.synchronize();
++                        @memcpy(h_stage.bytes[0..chunk], cpu_stage[0..chunk]);
++                        try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(first.dst_ptr + done, h_stage.bytes.ptr, chunk, stream.handle), "cuMemcpyHtoDAsync");
++                        done += chunk;
++                    }
++                    bytes_since_drop += first.loc.bytes;
++                    if (bytes_since_drop >= drop_interval) {
++                        shards.dropShardUpTo(first.loc.shard, first.loc.offset + first.loc.bytes);
++                        bytes_since_drop = 0;
++                    }
++                    ji += 1;
++                    continue;
+                 }
+-                ji += 1;
+-                continue;
+-            }
+ 
+-            batch.clearRetainingCapacity();
+-            var used: usize = 0;
+-            var max_end: u64 = first.loc.offset;
+-            while (ji < b.jobs.items.len) {
+-                const nxt = b.jobs.items[ji];
+-                if (nxt.loc.shard != first.loc.shard) break;
+-                if (used + nxt.loc.bytes > stage_cap) break;
+-                try batch.append(b.gpa, .{ .job = nxt, .buf_off = used });
+-                used += nxt.loc.bytes;
+-                max_end = @max(max_end, nxt.loc.offset + nxt.loc.bytes);
+-                ji += 1;
+-            }
++                batch.clearRetainingCapacity();
++                var used: usize = 0;
++                var max_end: u64 = first.loc.offset;
++                while (ji < b.jobs.items.len) {
++                    const nxt = b.jobs.items[ji];
++                    if (nxt.loc.shard != first.loc.shard) break;
++                    if (used + nxt.loc.bytes > stage_cap) break;
++                    try batch.append(b.gpa, .{ .job = nxt, .buf_off = used });
++                    used += nxt.loc.bytes;
++                    max_end = @max(max_end, nxt.loc.offset + nxt.loc.bytes);
++                    ji += 1;
++                }
+ 
+-            try readBatch4(shards, first.loc.shard, batch.items, cpu_stage);
+-            try stream.synchronize();
+-            @memcpy(h_stage.bytes[0..used], cpu_stage[0..used]);
++                try readBatch4(shards, first.loc.shard, batch.items, cpu_stage);
++                try stream.synchronize();
++                @memcpy(h_stage.bytes[0..used], cpu_stage[0..used]);
+ 
+-            var bi: usize = 0;
+-            while (bi < batch.items.len) {
+-                const bj = batch.items[bi];
+-                var run_len = bj.job.loc.bytes;
+-                bi += 1;
++                var bi: usize = 0;
+                 while (bi < batch.items.len) {
+-                    const nb = batch.items[bi];
+-                    if (nb.job.buf_base != bj.job.buf_base) break;
+-                    if (nb.job.dst_ptr != bj.job.dst_ptr + run_len) break;
+-                    if (nb.buf_off != bj.buf_off + run_len) break;
+-                    run_len += nb.job.loc.bytes;
++                    const bj = batch.items[bi];
++                    var run_len = bj.job.loc.bytes;
+                     bi += 1;
++                    while (bi < batch.items.len) {
++                        const nb = batch.items[bi];
++                        if (nb.job.buf_base != bj.job.buf_base) break;
++                        if (nb.job.dst_ptr != bj.job.dst_ptr + run_len) break;
++                        if (nb.buf_off != bj.buf_off + run_len) break;
++                        run_len += nb.job.loc.bytes;
++                        bi += 1;
++                    }
++                    try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(bj.job.dst_ptr, h_stage.bytes.ptr + bj.buf_off, run_len, stream.handle), "cuMemcpyHtoDAsync");
+                 }
+-                try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(bj.job.dst_ptr, h_stage.bytes.ptr + bj.buf_off, run_len, stream.handle), "cuMemcpyHtoDAsync");
++
++                bytes_since_drop += used;
++                if (bytes_since_drop >= drop_interval) {
++                    shards.dropShardUpTo(first.loc.shard, max_end);
++                    bytes_since_drop = 0;
++                }
++            }
++            try stream.synchronize();
++            if (cur_shard) |last| shards.dropShardCache(last);
++            b.jobs.clearRetainingCapacity();
++        }
++
++        if (b.f16_fixups.items.len > 0) {
++            for (b.f16_fixups.items) |fx| {
++                try k.f16ToBf16(stream, .{ .ptr = fx.ptr }, .{ .ptr = fx.ptr }, fx.n);
+             }
++            try stream.synchronize();
++            b.f16_fixups.clearRetainingCapacity();
++        }
++
++        if (b.pending_embed) |pe| {
++            const t_aligned = (pe.trellis.bytes + 255) & ~@as(usize, 255);
++            const s_aligned = (pe.signs.bytes + 255) & ~@as(usize, 255);
++            var d_emb_q = try DeviceBuffer.alloc(b.d, t_aligned + s_aligned);
++            defer d_emb_q.free();
+ 
+-            bytes_since_drop += used;
+-            if (bytes_since_drop >= drop_interval) {
+-                shards.dropShardUpTo(first.loc.shard, max_end);
+-                bytes_since_drop = 0;
++            const stage_cap = @min(h_stage.bytes.len, cpu_stage.len);
++            var done: usize = 0;
++            while (done < pe.trellis.bytes) {
++                const ch = @min(stage_cap, pe.trellis.bytes - done);
++                try shards.readRange(pe.trellis.shard, pe.trellis.offset + done, cpu_stage[0..ch]);
++                try stream.synchronize();
++                @memcpy(h_stage.bytes[0..ch], cpu_stage[0..ch]);
++                try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(d_emb_q.ptr + done, h_stage.bytes.ptr, ch, stream.handle), "cuMemcpyHtoDAsync");
++                done += ch;
+             }
++            try shards.readRangeSingle(pe.signs.shard, pe.signs.offset, cpu_stage[0..pe.signs.bytes]);
++            try stream.synchronize();
++            @memcpy(h_stage.bytes[0..pe.signs.bytes], cpu_stage[0..pe.signs.bytes]);
++            try b.d.check(b.d.api.cuMemcpyHtoDAsync_v2(d_emb_q.ptr + t_aligned, h_stage.bytes.ptr, pe.signs.bytes, stream.handle), "cuMemcpyHtoDAsync");
++
++            const groups: u32 = pe.dim >> 8;
++            const wpg: u32 = pe.trellis.shape[1] / groups;
++            const k_bits: u32 = (wpg - 1) >> 4;
++            try k.exl3DequantEmbedBf16(stream, .{ .ptr = d_emb_q.ptr }, .{ .ptr = d_emb_q.ptr + t_aligned }, .{ .ptr = pe.lo_ptr }, 0, pe.v_half, pe.dim, wpg, k_bits);
++            try k.exl3DequantEmbedBf16(stream, .{ .ptr = d_emb_q.ptr }, .{ .ptr = d_emb_q.ptr + t_aligned }, .{ .ptr = pe.hi_ptr }, pe.v_half, pe.vocab - pe.v_half, pe.dim, wpg, k_bits);
++            try stream.synchronize();
++            shards.dropShardCache(pe.trellis.shard);
++            b.pending_embed = null;
+         }
+-        try stream.synchronize();
+-        if (cur_shard) |last| shards.dropShardCache(last);
+-        b.jobs.clearRetainingCapacity();
+     }
+ 
+     fn executeLbf11(b: *Builder, shards: *const Shards, k: *const kernels.Kernels, stream: Stream, h_stage: HostBuffer, cpu_stage: []u8) !void {
+@@ -205,23 +306,37 @@ const Builder = struct {
+         std.sort.block(PackJob, b.pack_jobs.items, {}, PackJob.lessThan);
+         var max_bytes: usize = 128 * 1024 * 1024;
+         var max_blks: usize = 0;
++        var max_exl3_bytes: usize = 0;
+         for (b.pack_jobs.items) |pj| {
+             const bytes = @as(usize, pj.N) * pj.K * 2;
+-            if (bytes > max_bytes and bytes <= 800 * 1024 * 1024) max_bytes = bytes;
++            if (bytes > max_bytes and bytes <= 850 * 1024 * 1024) max_bytes = bytes;
+             const blks = @as(usize, pj.N) * (pj.K >> 8);
+             if (blks > max_blks) max_blks = blks;
++            for (pj.items[0..pj.n_items]) |it| {
++                if (it == .exl3) {
++                    const ex = it.exl3;
++                    const need = ((ex.trellis.bytes + 255) & ~@as(usize, 255)) +
++                        ((@as(usize, ex.K) * 2 + 255) & ~@as(usize, 255)) +
++                        ((@as(usize, ex.N_total) * 2 + 255) & ~@as(usize, 255));
++                    if (need > max_exl3_bytes) max_exl3_bytes = need;
++                }
++            }
+         }
+         var d_tmp = try DeviceBuffer.alloc(b.d, max_bytes);
+         defer d_tmp.free();
++        var d_exl3: ?DeviceBuffer = if (max_exl3_bytes > 0) try DeviceBuffer.alloc(b.d, max_exl3_bytes) else null;
++        defer if (d_exl3) |*dx| dx.free();
+         var ps = try lbf11_mod.PackStage.init(b.gpa, b.d, k, stream, max_blks);
+         defer ps.deinit();
+ 
+         var cur_shard: ?u32 = null;
++        var cached_t_shard: ?u32 = null;
++        var cached_t_off: u64 = 0;
+         for (b.pack_jobs.items) |pj| {
+-            const sh = pj.items[0].shard;
++            const sh = pj.items[0].firstLoc().shard;
+             if (cur_shard) |prev| if (prev != sh) shards.dropShardCache(prev);
+             cur_shard = sh;
+-            const packed_w = try ps.packFromShards(b.owned, shards, pj.items[0..pj.n_items], pj.N, pj.K, h_stage, cpu_stage, d_tmp);
++            const packed_w = try ps.packItems(b.owned, shards, pj.items[0..pj.n_items], pj.N, pj.K, h_stage, cpu_stage, d_tmp, d_exl3, &cached_t_shard, &cached_t_off);
+             pj.dst.* = .{ .lbf11 = packed_w };
+         }
+         if (cur_shard) |last| shards.dropShardCache(last);
+@@ -233,14 +348,73 @@ fn fmt(buf: []u8, comptime f: []const u8, args: anytype) ![]const u8 {
+     return std.fmt.bufPrint(buf, f, args);
+ }
+ 
+-fn loadWideConn(shards: *const Shards, bld: *Builder, sub: u32, kind: []const u8, max_forget: f32) !WideConn {
+-    var b: [128]u8 = undefined;
+-    const rl = try shards.get(try fmt(&b, "layers.{d}.{s}_connection.reader.read_logit", .{ sub, kind }), .bf16, &.{3});
+-    const wl = try shards.get(try fmt(&b, "layers.{d}.{s}_connection.writer.write_logit", .{ sub, kind }), .bf16, &.{3});
+-    const rt = try shards.get(try fmt(&b, "layers.{d}.{s}_connection.writer.discount.retention_logit", .{ sub, kind }), .bf16, &.{3});
+-    const rlv = try wt.readBf16x3(shards, rl);
+-    const wlv = try wt.readBf16x3(shards, wl);
+-    const rtv = try wt.readBf16x3(shards, rt);
++fn getHalfOrBf16(s: *const Shards, name: []const u8, shape: []const u32) !TensorLoc {
++    const loc = s.tensors.get(name) orelse {
++        std.log.err("nemochonk_cuda: missing tensor {s}", .{name});
++        return error.MissingTensor;
++    };
++    if ((loc.dtype != .bf16 and loc.dtype != .f16) or (shape.len > 0 and (loc.rank != shape.len or !std.mem.eql(u32, loc.shape[0..loc.rank], shape)))) {
++        std.log.err("nemochonk_cuda: tensor {s} is {s} {any}, expected bf16/f16 {any}", .{ name, @tagName(loc.dtype), loc.shape[0..loc.rank], shape });
++        return error.TensorShape;
++    }
++    return loc;
++}
++
++fn readHalfOrBf16x3(shards: *const Shards, loc: TensorLoc) ![3]f32 {
++    if (loc.dtype == .bf16) return wt.readBf16x3(shards, loc);
++    var raw: [6]u8 = undefined;
++    try shards.readRangeSingle(loc.shard, loc.offset, &raw);
++    const h0: f16 = @bitCast(std.mem.readInt(u16, raw[0..2], .little));
++    const h1: f16 = @bitCast(std.mem.readInt(u16, raw[2..4], .little));
++    const h2: f16 = @bitCast(std.mem.readInt(u16, raw[4..6], .little));
++    return .{ @floatCast(h0), @floatCast(h1), @floatCast(h2) };
++}
++
++fn resolveExl3Signs(s: *const Shards, base_prefix: []const u8, suffix_h: []const u8, suffix_p: []const u8, dim: u32) !struct { loc: TensorLoc, is_packed: bool } {
++    var b: [192]u8 = undefined;
++    if (s.tensors.get(try fmt(&b, "{s}.{s}", .{ base_prefix, suffix_h }))) |loc| {
++        try loc.expect(.f16, &.{dim});
++        return .{ .loc = loc, .is_packed = false };
++    }
++    const loc = try s.get(try fmt(&b, "{s}.{s}", .{ base_prefix, suffix_p }), .i16, &.{dim / 16});
++    return .{ .loc = loc, .is_packed = true };
++}
++
++fn resolveLinearItem(s: *const Shards, base_prefix: []const u8, N: u32, K: u32) !PackItem {
++    var b: [192]u8 = undefined;
++    if (s.tensors.get(try fmt(&b, "{s}.trellis", .{base_prefix}))) |tr| {
++        if (tr.dtype != .i16 or tr.rank != 3 or tr.shape[0] != K / 16 or tr.shape[1] != N / 16 or tr.shape[2] % 8 != 0) {
++            std.log.err("nemochonk_cuda: bad EXL3 trellis {s}.trellis shape {any}", .{ base_prefix, tr.shape[0..tr.rank] });
++            return error.TensorShape;
++        }
++        const su = try resolveExl3Signs(s, base_prefix, "suh", "su", K);
++        const sv = try resolveExl3Signs(s, base_prefix, "svh", "sv", N);
++        return .{ .exl3 = .{
++            .trellis = tr,
++            .suh = su.loc,
++            .svh = sv.loc,
++            .su_packed = su.is_packed,
++            .sv_packed = sv.is_packed,
++            .K = K,
++            .N_out = N,
++            .N_total = N,
++            .nb_off = 0,
++            .k2 = tr.shape[2] / 8,
++        } };
++    }
++    const w = try getHalfOrBf16(s, try fmt(&b, "{s}.weight", .{base_prefix}), &.{ N, K });
++    return .{ .raw = w };
++}
++
++fn loadWideConn(shards: *const Shards, bld: *Builder, prefix: []const u8, kind: []const u8, max_forget: f32) !WideConn {
++    var b: [192]u8 = undefined;
++    const rl = try getHalfOrBf16(shards, try fmt(&b, "{s}.{s}_connection.reader.read_logit", .{ prefix, kind }), &.{3});
++    const wl = try getHalfOrBf16(shards, try fmt(&b, "{s}.{s}_connection.writer.write_logit", .{ prefix, kind }), &.{3});
++    const rt = shards.tensors.get(try fmt(&b, "{s}.{s}_connection.writer.discount.retention_logit", .{ prefix, kind })) orelse
++        try getHalfOrBf16(shards, try fmt(&b, "{s}.{s}_connection.writer.retention_logit", .{ prefix, kind }), &.{3});
++    const rlv = try readHalfOrBf16x3(shards, rl);
++    const wlv = try readHalfOrBf16x3(shards, wl);
++    const rtv = try readHalfOrBf16x3(shards, rt);
+     var ww: [3]f32 = undefined;
+     var rts: [3]f32 = undefined;
+     for (0..3) |s| {
+@@ -258,26 +432,38 @@ fn loadWideConn(shards: *const Shards, bld: *Builder, sub: u32, kind: []const u8
+ }
+ 
+ fn queueDsa(c: *const Config, prefix: []const u8, has_indexer: bool, shards: *const Shards, bld: *Builder, dst: *Dsa) !void {
+-    var b: [160]u8 = undefined;
++    var b: [192]u8 = undefined;
+     const H = c.hidden;
+     const q_dim = c.attn_heads * c.head_dim;
+     const kv_dim = c.kv_heads * c.head_dim;
+ 
+-    const wq = try shards.get(try fmt(&b, "{s}.attention.wq.weight", .{prefix}), .bf16, &.{ q_dim, H });
+-    const wk = try shards.get(try fmt(&b, "{s}.attention.wk.weight", .{prefix}), .bf16, &.{ kv_dim, H });
+-    const wv = try shards.get(try fmt(&b, "{s}.attention.wv.weight", .{prefix}), .bf16, &.{ kv_dim, H });
+-    const wo = try shards.get(try fmt(&b, "{s}.attention.wo.weight", .{prefix}), .bf16, &.{ H, q_dim });
++    const wq = if (c.hf_keys)
++        try resolveLinearItem(shards, try fmt(&b, "{s}.mixer.q_proj", .{prefix}), q_dim, H)
++    else
++        try resolveLinearItem(shards, try fmt(&b, "{s}.attention.wq", .{prefix}), q_dim, H);
++    const wk = if (c.hf_keys)
++        try resolveLinearItem(shards, try fmt(&b, "{s}.mixer.k_proj", .{prefix}), kv_dim, H)
++    else
++        try resolveLinearItem(shards, try fmt(&b, "{s}.attention.wk", .{prefix}), kv_dim, H);
++    const wv = if (c.hf_keys)
++        try resolveLinearItem(shards, try fmt(&b, "{s}.mixer.v_proj", .{prefix}), kv_dim, H)
++    else
++        try resolveLinearItem(shards, try fmt(&b, "{s}.attention.wv", .{prefix}), kv_dim, H);
++    const wo = if (c.hf_keys)
++        try resolveLinearItem(shards, try fmt(&b, "{s}.mixer.o_proj", .{prefix}), H, q_dim)
++    else
++        try resolveLinearItem(shards, try fmt(&b, "{s}.attention.wo", .{prefix}), H, q_dim);
+ 
+     dst.* = .{ .qkv_fused = undefined, .wo = undefined, .indexer = null };
+     try bld.queueLbf11(&.{wo}, q_dim, &dst.wo);
+     if (has_indexer) {
+-        const qin_w = try shards.get(try fmt(&b, "{s}.attention.indexer.q_input_norm.weight", .{prefix}), .bf16, &.{H});
+-        const qin_b = try shards.get(try fmt(&b, "{s}.attention.indexer.q_input_norm.bias", .{prefix}), .bf16, &.{H});
+-        const wqb = try shards.get(try fmt(&b, "{s}.attention.indexer.wq_b.weight", .{prefix}), .bf16, &.{ c.ix_heads * c.ix_dim, H });
+-        const ix_wk = try shards.get(try fmt(&b, "{s}.attention.indexer.wk.weight", .{prefix}), .bf16, &.{ c.ix_dim, H });
+-        const kn_w = try shards.get(try fmt(&b, "{s}.attention.indexer.k_norm.weight", .{prefix}), .bf16, &.{c.ix_dim});
+-        const kn_b = try shards.get(try fmt(&b, "{s}.attention.indexer.k_norm.bias", .{prefix}), .bf16, &.{c.ix_dim});
+-        const wp = try shards.get(try fmt(&b, "{s}.attention.indexer.weights_proj.weight", .{prefix}), .bf16, &.{ c.ix_heads, H });
++        const qin_w = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_q_input_norm.weight", .{prefix}) else try fmt(&b, "{s}.attention.indexer.q_input_norm.weight", .{prefix}), &.{H});
++        const qin_b = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_q_input_norm.bias", .{prefix}) else try fmt(&b, "{s}.attention.indexer.q_input_norm.bias", .{prefix}), &.{H});
++        const wqb = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_wq_b", .{prefix}) else try fmt(&b, "{s}.attention.indexer.wq_b", .{prefix}), c.ix_heads * c.ix_dim, H);
++        const ix_wk = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_wk", .{prefix}) else try fmt(&b, "{s}.attention.indexer.wk", .{prefix}), c.ix_dim, H);
++        const kn_w = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_k_norm.weight", .{prefix}) else try fmt(&b, "{s}.attention.indexer.k_norm.weight", .{prefix}), &.{c.ix_dim});
++        const kn_b = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_k_norm.bias", .{prefix}) else try fmt(&b, "{s}.attention.indexer.k_norm.bias", .{prefix}), &.{c.ix_dim});
++        const wp = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.indexer_weights_proj", .{prefix}) else try fmt(&b, "{s}.attention.indexer.weights_proj", .{prefix}), c.ix_heads, H);
+         try bld.queueLbf11(&.{ wq, wk, wv, ix_wk }, H, &dst.qkv_fused);
+         dst.indexer = .{
+             .q_input_norm_w = try bld.rawTensor(qin_w),
+@@ -295,7 +481,9 @@ fn queueDsa(c: *const Config, prefix: []const u8, has_indexer: bool, shards: *co
+ }
+ 
+ fn queueMoe(gpa: std.mem.Allocator, d: *const Driver, c: *const Config, prefix: []const u8, has_wide: bool, shards: *const Shards, bld: *Builder, dst: *Moe) !void {
+-    var b: [160]u8 = undefined;
++    var b: [192]u8 = undefined;
++    var mp_buf: [160]u8 = undefined;
++    const mp = if (c.hf_keys) try fmt(&mp_buf, "{s}.ffn", .{prefix}) else prefix;
+     const H = c.hidden;
+     const L = c.latent;
+     const I = c.moe_inter;
+@@ -304,79 +492,349 @@ fn queueMoe(gpa: std.mem.Allocator, d: *const Driver, c: *const Config, prefix:
+     var srl: ?Ref = null;
+     var srd: [3]f32 = .{ 0, 0, 0 };
+     if (has_wide) {
+-        const srl_loc = try shards.get(try fmt(&b, "{s}.shortcut_moe_reader.read_logit", .{prefix}), .bf16, &.{3});
+-        srd = wt.precomputeReadSc(try wt.readBf16x3(shards, srl_loc));
++        const srl_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.shortcut_moe_reader.read_logit", .{mp}), &.{3});
++        srd = wt.precomputeReadSc(try readHalfOrBf16x3(shards, srl_loc));
+         srl = try bld.rawTensor(srl_loc);
+     }
+-    const sn = try bld.rawTensor(try shards.get(try fmt(&b, "{s}.shortcut_moe_pre_norm.weight", .{prefix}), .bf16, &.{H}));
+-    const gate = try shards.get(try fmt(&b, "{s}.gate.weight", .{prefix}), .bf16, &.{ E, H });
+-    const rb = try bld.rawTensor(try shards.get(try fmt(&b, "{s}.router_biases", .{prefix}), .f32, &.{E}));
+-    const dp = try shards.get(try fmt(&b, "{s}.routed_expert_down_proj.weight", .{prefix}), .bf16, &.{ L, H });
+-    const en = try bld.rawTensor(try shards.get(try fmt(&b, "{s}.routed_expert_norm.weight", .{prefix}), .bf16, &.{L}));
+-    const up = try shards.get(try fmt(&b, "{s}.routed_expert_up_proj.weight", .{prefix}), .bf16, &.{ H, L });
+-    const sw1 = try shards.get(try fmt(&b, "{s}.shared_experts.w1.weight", .{prefix}), .bf16, &.{ I, H });
+-    const sw2 = try shards.get(try fmt(&b, "{s}.shared_experts.w2.weight", .{prefix}), .bf16, &.{ H, I });
+-
+-    const w1p_sz: usize = @as(usize, I) * (L / 2);
+-    const w1s_sz: usize = @as(usize, I) * (L / 32);
+-    const w2p_sz: usize = @as(usize, L) * (I / 2);
+-    const w2s_sz: usize = @as(usize, L) * (I / 32);
+-    const exp_stride: usize = (w1p_sz + w1s_sz + w2p_sz + w2s_sz + 255) & ~@as(usize, 255);
+-    const e_half: usize = E / 2;
+-    var experts_lo = try DeviceBuffer.alloc(d, e_half * exp_stride);
+-    errdefer experts_lo.free();
+-    var experts_hi = try DeviceBuffer.alloc(d, (@as(usize, E) - e_half) * exp_stride);
+-    errdefer experts_hi.free();
+-
+-    const table_sz = @as(usize, E) * @sizeOf(kernels.ExpertPtrs);
+-    const table_sl = try bld.owned.allocSlice(table_sz);
+-    var table = DeviceBuffer{ .d = d, .ptr = table_sl.ptr, .len = table_sz, .borrowed = true };
+-    const host_rows = try gpa.alloc(kernels.ExpertPtrs, E);
+-    defer gpa.free(host_rows);
+-
+-    for (0..E) |ei| {
+-        const e: u32 = @intCast(ei);
+-        const w1p = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.weight", .{ prefix, e }), .u8, &.{ I, L / 2 });
+-        const w1s = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.weight_scale", .{ prefix, e }), .u8, &.{ I, L / 32 });
+-        const w2p = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.weight", .{ prefix, e }), .u8, &.{ L, I / 2 });
+-        const w2s = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.weight_scale", .{ prefix, e }), .u8, &.{ L, I / 32 });
+-        const buf_base = if (ei < e_half) experts_lo.ptr else experts_hi.ptr;
+-        const local_i = if (ei < e_half) ei else (ei - e_half);
+-        const base_ptr = buf_base + local_i * exp_stride;
+-        const p_w1p = base_ptr;
+-        const p_w1s = p_w1p + w1p_sz;
+-        const p_w2p = p_w1s + w1s_sz;
+-        const p_w2s = p_w2p + w2p_sz;
+-        try bld.rawInto(w1p, p_w1p, buf_base);
+-        try bld.rawInto(w1s, p_w1s, buf_base);
+-        try bld.rawInto(w2p, p_w2p, buf_base);
+-        try bld.rawInto(w2s, p_w2s, buf_base);
+-        host_rows[ei] = .{ .w1p = p_w1p, .w1s = p_w1s, .w2p = p_w2p, .w2s = p_w2s };
++    const sn = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.shortcut_moe_pre_norm.weight", .{mp}), &.{H}));
++    const gate = try resolveLinearItem(shards, try fmt(&b, "{s}.gate", .{mp}), E, H);
++    const rb = try bld.rawTensor(try shards.get(try fmt(&b, "{s}.router_biases", .{mp}), .f32, &.{E}));
++    const dp = try resolveLinearItem(shards, try fmt(&b, "{s}.routed_expert_down_proj", .{mp}), L, H);
++    const en = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.routed_expert_norm.weight", .{mp}), &.{L}));
++    const up = try resolveLinearItem(shards, try fmt(&b, "{s}.routed_expert_up_proj", .{mp}), H, L);
++    const sw1 = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.shared_w1", .{mp}) else try fmt(&b, "{s}.shared_experts.w1", .{mp}), I, H);
++    const sw2 = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.shared_w2", .{mp}) else try fmt(&b, "{s}.shared_experts.w2", .{mp}), H, I);
++
++    const is_exl3_exp = shards.tensors.contains(try fmt(&b, "{s}.experts.0.w1.trellis", .{mp}));
++    if (is_exl3_exp) {
++        const w1_suh_sl = try bld.owned.allocSlice(@as(usize, E) * L * 2);
++        const w1_svh_sl = try bld.owned.allocSlice(@as(usize, E) * I * 2);
++        const w2_suh_sl = try bld.owned.allocSlice(@as(usize, E) * I * 2);
++        const w2_svh_sl = try bld.owned.allocSlice(@as(usize, E) * L * 2);
++        const w1_tp_sl = try bld.owned.allocSlice(@as(usize, E) * 8);
++        const w2_tp_sl = try bld.owned.allocSlice(@as(usize, E) * 8);
++        const w1_k2_sl = try bld.owned.allocSlice(@as(usize, E) * 4);
++        const w2_k2_sl = try bld.owned.allocSlice(@as(usize, E) * 4);
++
++        const pairs = try gpa.alloc(Exl3ExpertPairLoc, E);
++        errdefer gpa.free(pairs);
++
++        for (0..E) |ei| {
++            const e: u32 = @intCast(ei);
++            const w1t = shards.tensors.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ mp, e })) orelse return error.MissingTensor;
++            const w2t = shards.tensors.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ mp, e })) orelse return error.MissingTensor;
++            if (w1t.dtype != .i16 or w1t.rank != 3 or w1t.shape[0] != L / 16 or w1t.shape[1] != I / 16 or w1t.shape[2] % 8 != 0) return error.TensorShape;
++            if (w2t.dtype != .i16 or w2t.rank != 3 or w2t.shape[0] != I / 16 or w2t.shape[1] != L / 16 or w2t.shape[2] % 8 != 0) return error.TensorShape;
++
++            const w1_su = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.suh", .{ mp, e }), .f16, &.{L});
++            const w1_sv = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.svh", .{ mp, e }), .f16, &.{I});
++            const w2_su = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.suh", .{ mp, e }), .f16, &.{I});
++            const w2_sv = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.svh", .{ mp, e }), .f16, &.{L});
++
++            try bld.rawInto(w1_su, w1_suh_sl.ptr + ei * L * 2, w1_suh_sl.buf_base);
++            try bld.rawInto(w1_sv, w1_svh_sl.ptr + ei * I * 2, w1_svh_sl.buf_base);
++            try bld.rawInto(w2_su, w2_suh_sl.ptr + ei * I * 2, w2_suh_sl.buf_base);
++            try bld.rawInto(w2_sv, w2_svh_sl.ptr + ei * L * 2, w2_svh_sl.buf_base);
++
++            pairs[ei] = .{
++                .w1_trellis = w1t,
++                .w2_trellis = w2t,
++                .w1_k2 = @intCast(w1t.shape[2] / 8),
++                .w2_k2 = @intCast(w2t.shape[2] / 8),
++            };
++        }
++
++        const empty_buf = DeviceBuffer{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
++        dst.* = .{
++            .shortcut_read_logit = srl,
++            .shortcut_rd = srd,
++            .shortcut_norm = sn,
++            .gate_down_fused = undefined,
++            .gate = undefined,
++            .router_biases = rb,
++            .down_proj = undefined,
++            .expert_norm = en,
++            .up_proj = undefined,
++            .shared_w1 = undefined,
++            .shared_w2 = undefined,
++            .table = empty_buf,
++            .experts_lo = empty_buf,
++            .experts_hi = empty_buf,
++            .exl3 = .{
++                .w1_suh = .{ .ptr = w1_suh_sl.ptr },
++                .w1_svh = .{ .ptr = w1_svh_sl.ptr },
++                .w2_suh = .{ .ptr = w2_suh_sl.ptr },
++                .w2_svh = .{ .ptr = w2_svh_sl.ptr },
++                .w1_tp = .{ .ptr = w1_tp_sl.ptr },
++                .w2_tp = .{ .ptr = w2_tp_sl.ptr },
++                .w1_k2 = .{ .ptr = w1_k2_sl.ptr },
++                .w2_k2 = .{ .ptr = w2_k2_sl.ptr },
++            },
++        };
++        try bld.exl3_moes.append(gpa, .{
++            .dst = dst,
++            .w1_suh = .{ .ptr = w1_suh_sl.ptr },
++            .w1_svh = .{ .ptr = w1_svh_sl.ptr },
++            .w2_suh = .{ .ptr = w2_suh_sl.ptr },
++            .w2_svh = .{ .ptr = w2_svh_sl.ptr },
++            .w1_tp = .{ .ptr = w1_tp_sl.ptr },
++            .w2_tp = .{ .ptr = w2_tp_sl.ptr },
++            .w1_k2 = .{ .ptr = w1_k2_sl.ptr },
++            .w2_k2 = .{ .ptr = w2_k2_sl.ptr },
++            .pairs = pairs,
++        });
++    } else {
++        const w1p_sz: usize = @as(usize, I) * (L / 2);
++        const w1s_sz: usize = @as(usize, I) * (L / 32);
++        const w2p_sz: usize = @as(usize, L) * (I / 2);
++        const w2s_sz: usize = @as(usize, L) * (I / 32);
++        const exp_stride: usize = (w1p_sz + w1s_sz + w2p_sz + w2s_sz + 255) & ~@as(usize, 255);
++        const e_half: usize = E / 2;
++        var experts_lo = try DeviceBuffer.alloc(d, e_half * exp_stride);
++        errdefer experts_lo.free();
++        var experts_hi = try DeviceBuffer.alloc(d, (@as(usize, E) - e_half) * exp_stride);
++        errdefer experts_hi.free();
++
++        const table_sz = @as(usize, E) * @sizeOf(kernels.ExpertPtrs);
++        const table_sl = try bld.owned.allocSlice(table_sz);
++        var table = DeviceBuffer{ .d = d, .ptr = table_sl.ptr, .len = table_sz, .borrowed = true };
++        const host_rows = try gpa.alloc(kernels.ExpertPtrs, E);
++        defer gpa.free(host_rows);
++
++        for (0..E) |ei| {
++            const e: u32 = @intCast(ei);
++            const w1p = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.weight", .{ mp, e }), .u8, &.{ I, L / 2 });
++            const w1s = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.weight_scale", .{ mp, e }), .u8, &.{ I, L / 32 });
++            const w2p = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.weight", .{ mp, e }), .u8, &.{ L, I / 2 });
++            const w2s = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.weight_scale", .{ mp, e }), .u8, &.{ L, I / 32 });
++            const buf_base = if (ei < e_half) experts_lo.ptr else experts_hi.ptr;
++            const local_i = if (ei < e_half) ei else (ei - e_half);
++            const base_ptr = buf_base + local_i * exp_stride;
++            const p_w1p = base_ptr;
++            const p_w1s = p_w1p + w1p_sz;
++            const p_w2p = p_w1s + w1s_sz;
++            const p_w2s = p_w2p + w2p_sz;
++            try bld.rawInto(w1p, p_w1p, buf_base);
++            try bld.rawInto(w1s, p_w1s, buf_base);
++            try bld.rawInto(w2p, p_w2p, buf_base);
++            try bld.rawInto(w2s, p_w2s, buf_base);
++            host_rows[ei] = .{ .w1p = p_w1p, .w1s = p_w1s, .w2p = p_w2p, .w2s = p_w2s };
++        }
++        try table.upload(0, std.mem.sliceAsBytes(host_rows));
++
++        dst.* = .{
++            .shortcut_read_logit = srl,
++            .shortcut_rd = srd,
++            .shortcut_norm = sn,
++            .gate_down_fused = undefined,
++            .gate = undefined,
++            .router_biases = rb,
++            .down_proj = undefined,
++            .expert_norm = en,
++            .up_proj = undefined,
++            .shared_w1 = undefined,
++            .shared_w2 = undefined,
++            .table = table,
++            .experts_lo = experts_lo,
++            .experts_hi = experts_hi,
++        };
+     }
+-    try table.upload(0, std.mem.sliceAsBytes(host_rows));
+-
+-    dst.* = .{
+-        .shortcut_read_logit = srl,
+-        .shortcut_rd = srd,
+-        .shortcut_norm = sn,
+-        .gate_down_fused = undefined,
+-        .gate = undefined,
+-        .router_biases = rb,
+-        .down_proj = undefined,
+-        .expert_norm = en,
+-        .up_proj = undefined,
+-        .shared_w1 = undefined,
+-        .shared_w2 = undefined,
+-        .table = table,
+-        .experts_lo = experts_lo,
+-        .experts_hi = experts_hi,
+-    };
+     try bld.queueLbf11(&.{ gate, dp }, H, &dst.gate_down_fused);
+     try bld.queueLbf11(&.{up}, L, &dst.up_proj);
+     try bld.queueLbf11(&.{sw1}, H, &dst.shared_w1);
+     try bld.queueLbf11(&.{sw2}, I, &dst.shared_w2);
+ }
+ 
++fn loadAllExl3Experts(
++    gpa: std.mem.Allocator,
++    d: *const Driver,
++    c: *const Config,
++    shards: *const Shards,
++    k: *const kernels.Kernels,
++    stream: Stream,
++    bld: *Builder,
++    h_stage: HostBuffer,
++    cpu_stage: []u8,
++    m: *Model,
++) !void {
++    if (bld.exl3_moes.items.len == 0) return;
++    const E = c.experts;
++    const n_layers = bld.exl3_moes.items.len;
++
++    var free_vram: usize = 0;
++    var total_vram: usize = 0;
++    try d.check(d.api.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
++
++    var reserve_bytes: u64 = 2304 * 1024 * 1024;
++    if (c_stdlib.getenv("TF_NEMOCHONK_VRAM_RESERVE_MIB")) | env_res | {
++        if (std.fmt.parseInt(u64, std.mem.span(env_res), 10)) |mib| {
++            reserve_bytes = mib * 1024 * 1024;
++        } else |_| {}
++    }
++
++    var vram_budget: u64 = if (free_vram > reserve_bytes) (free_vram - reserve_bytes) else 0;
++    if (c_stdlib.getenv("TF_NEMOCHONK_VRAM_CAP_GIB")) |env_cap| {
++        if (std.fmt.parseFloat(f64, std.mem.span(env_cap))) |cap_gib| {
++            const cap_bytes: u64 = @intFromFloat(cap_gib * 1024.0 * 1024.0 * 1024.0);
++            const used_dense: u64 = m.owned.bytes;
++            const sim_budget: u64 = if (cap_bytes > used_dense + reserve_bytes) (cap_bytes - used_dense - reserve_bytes) else 0;
++            vram_budget = @min(vram_budget, sim_budget);
++        } else |_| {}
++    }
++
++    const OrderItem = struct {
++        li: u32,
++        ei: u32,
++        k2_sum: i32,
++        bytes: usize,
++        fn hotFirst(_: void, a: @This(), b: @This()) bool {
++            if (a.k2_sum != b.k2_sum) return a.k2_sum > b.k2_sum;
++            if (a.li != b.li) return a.li < b.li;
++            return a.ei < b.ei;
++        }
++    };
++
++    var order = try gpa.alloc(OrderItem, n_layers * E);
++    defer gpa.free(order);
++    var oi: usize = 0;
++    for (bld.exl3_moes.items, 0..) |plan, li| {
++        for (plan.pairs, 0..) |pr, ei| {
++            const b1 = (pr.w1_trellis.bytes + 255) & ~@as(usize, 255);
++            const b2 = (pr.w2_trellis.bytes + 255) & ~@as(usize, 255);
++            order[oi] = .{
++                .li = @intCast(li),
++                .ei = @intCast(ei),
++                .k2_sum = pr.w1_k2 + pr.w2_k2,
++                .bytes = b1 + b2,
++            };
++            oi += 1;
++        }
++    }
++    // Place hottest higher-precision experts into VRAM first, spilling only trailing cold experts to UVA pinned RAM.
++    std.sort.block(OrderItem, order, {}, OrderItem.hotFirst);
++
++    const w1_tps = try gpa.alloc(u64, n_layers * E);
++    defer gpa.free(w1_tps);
++    const w2_tps = try gpa.alloc(u64, n_layers * E);
++    defer gpa.free(w2_tps);
++    const w1_k2s = try gpa.alloc(i32, n_layers * E);
++    defer gpa.free(w1_k2s);
++    const w2_k2s = try gpa.alloc(i32, n_layers * E);
++    defer gpa.free(w2_k2s);
++
++    const HostReadJob = struct {
++        loc: TensorLoc,
++        dst: []u8,
++        fn lessThan(_: void, a: @This(), b: @This()) bool {
++            if (a.loc.shard != b.loc.shard) return a.loc.shard < b.loc.shard;
++            return a.loc.offset < b.loc.offset;
++        }
++    };
++    var host_reads = std.ArrayList(HostReadJob).empty;
++    defer host_reads.deinit(gpa);
++
++    const slab_sz: usize = 256 * 1024 * 1024;
++    var cur_vram_slab: ?DeviceBuffer = null;
++    var cur_vram_off: usize = 0;
++    var vram_used: u64 = 0;
++    var vram_count: usize = 0;
++
++    var cur_host_slab: ?HostBuffer = null;
++    var cur_host_dev: cuda.abi.DevicePtr = 0;
++    var cur_host_off: usize = 0;
++    var host_used: u64 = 0;
++    var host_count: usize = 0;
++
++    for (order) |it| {
++        const plan = bld.exl3_moes.items[it.li];
++        const pr = plan.pairs[it.ei];
++        const b1 = (pr.w1_trellis.bytes + 255) & ~@as(usize, 255);
++        const need = it.bytes;
++        const flat_i = @as(usize, it.li) * E + it.ei;
++        w1_k2s[flat_i] = pr.w1_k2;
++        w2_k2s[flat_i] = pr.w2_k2;
++
++        var placed_vram = false;
++        if (vram_used + need <= vram_budget) {
++            if (cur_vram_slab == null or cur_vram_off + need > cur_vram_slab.?.len) {
++                const alloc_sz = @min(@max(slab_sz, need), @as(usize, @intCast(vram_budget - vram_used)));
++                if (DeviceBuffer.alloc(d, alloc_sz)) |nb| {
++                    try m.exl3_vram_slabs.append(gpa, nb);
++                    cur_vram_slab = nb;
++                    cur_vram_off = 0;
++                } else |_| {
++                    vram_budget = vram_used;
++                }
++            }
++            if (cur_vram_slab != null and cur_vram_off + need <= cur_vram_slab.?.len) {
++                const base_ptr = cur_vram_slab.?.ptr + cur_vram_off;
++                const buf_base = cur_vram_slab.?.ptr;
++                w1_tps[flat_i] = base_ptr;
++                w2_tps[flat_i] = base_ptr + b1;
++                try bld.rawInto(pr.w1_trellis, base_ptr, buf_base);
++                try bld.rawInto(pr.w2_trellis, base_ptr + b1, buf_base);
++                cur_vram_off += need;
++                vram_used += need;
++                vram_count += 1;
++                placed_vram = true;
++            }
++        }
++        if (!placed_vram) {
++            if (cur_host_slab == null or cur_host_off + need > cur_host_slab.?.bytes.len) {
++                const alloc_sz = @max(slab_sz, need);
++                const hb = try HostBuffer.allocMapped(d, alloc_sz);
++                try m.exl3_host_slabs.append(gpa, hb);
++                cur_host_slab = hb;
++                cur_host_dev = try hb.device();
++                cur_host_off = 0;
++            }
++            const base_dev = cur_host_dev + cur_host_off;
++            const host_bytes = cur_host_slab.?.bytes;
++            w1_tps[flat_i] = base_dev;
++            w2_tps[flat_i] = base_dev + b1;
++            try host_reads.append(gpa, .{ .loc = pr.w1_trellis, .dst = host_bytes[cur_host_off..][0..pr.w1_trellis.bytes] });
++            try host_reads.append(gpa, .{ .loc = pr.w2_trellis, .dst = host_bytes[cur_host_off + b1 ..][0..pr.w2_trellis.bytes] });
++            cur_host_off += need;
++            host_used += need;
++            host_count += 1;
++        }
++    }
++
++    // Stream VRAM-placed expert trellises sequentially
++    try bld.executeRaw(shards, k, stream, h_stage, cpu_stage);
++
++    // Stream UVA-pinned cold expert trellises sequentially
++    if (host_reads.items.len > 0) {
++        std.sort.block(HostReadJob, host_reads.items, {}, HostReadJob.lessThan);
++        var cur_sh: ?u32 = null;
++        for (host_reads.items) |hr| {
++            if (cur_sh) |prev| if (prev != hr.loc.shard) shards.dropShardCache(prev);
++            cur_sh = hr.loc.shard;
++            try shards.readRangeSingle(hr.loc.shard, hr.loc.offset, hr.dst);
++        }
++        if (cur_sh) |last| shards.dropShardCache(last);
++    }
++
++    // Upload per-layer pointer & bitrate tables to GPU
++    for (bld.exl3_moes.items, 0..) |plan, li| {
++        const base = li * E;
++        try d.check(d.api.cuMemcpyHtoD_v2(plan.w1_tp.ptr, w1_tps[base..][0..E].ptr, @as(usize, E) * 8), "cuMemcpyHtoD");
++        try d.check(d.api.cuMemcpyHtoD_v2(plan.w2_tp.ptr, w2_tps[base..][0..E].ptr, @as(usize, E) * 8), "cuMemcpyHtoD");
++        try d.check(d.api.cuMemcpyHtoD_v2(plan.w1_k2.ptr, w1_k2s[base..][0..E].ptr, @as(usize, E) * 4), "cuMemcpyHtoD");
++        try d.check(d.api.cuMemcpyHtoD_v2(plan.w2_k2.ptr, w2_k2s[base..][0..E].ptr, @as(usize, E) * 4), "cuMemcpyHtoD");
++    }
++
++    for (m.exl3_vram_slabs.items) |sb| m.total_vram_bytes += sb.len;
++    m.total_host_pinned_bytes = host_used;
++    std.log.info("nemochonk_cuda: EXL3 routed experts: {d}/{d} in VRAM ({d:.2} GiB), {d} spilled to UVA pinned RAM ({d:.2} GiB)", .{
++        vram_count,
++        vram_count + host_count,
++        @as(f64, @floatFromInt(vram_used)) / @as(f64, 1024 * 1024 * 1024),
++        host_count,
++        @as(f64, @floatFromInt(host_used)) / @as(f64, 1024 * 1024 * 1024),
++    });
++}
++
+ pub const Model = struct {
+     gpa: std.mem.Allocator,
+     c: Config,
+@@ -385,7 +843,10 @@ pub const Model = struct {
+     head: Head = undefined,
+     mtp: ?Mtp = null,
+     owned: Owned,
++    exl3_vram_slabs: std.ArrayList(DeviceBuffer) = .empty,
++    exl3_host_slabs: std.ArrayList(HostBuffer) = .empty,
+     total_vram_bytes: u64 = 0,
++    total_host_pinned_bytes: u64 = 0,
+ 
+     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, stream: Stream, k: *const kernels.Kernels, c: Config, shards: *const Shards, opts: LoadOptions) !Model {
+         var m = Model{
+@@ -400,15 +861,17 @@ pub const Model = struct {
+         defer bld.deinit();
+ 
+         const H = c.hidden;
+-        var b: [160]u8 = undefined;
++        var b: [192]u8 = undefined;
++        var pbuf: [160]u8 = undefined;
+ 
+         for (c.blocks(), 0..) |spec, bi| {
+             const ms = spec.mixer_sub;
++            const lp = if (c.hf_keys) try fmt(&pbuf, "model.language_model.layers.{d}", .{bi}) else try fmt(&pbuf, "layers.{d}", .{ms});
+             const blk = &m.blocks[bi];
+             blk.* = .{
+                 .spec = spec,
+-                .attn_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention_norm.weight", .{ms}), .bf16, &.{H})),
+-                .attn_conn = try loadWideConn(shards, &bld, ms, "attention", c.max_forget),
++                .attn_norm = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.attention_norm.weight", .{lp}), &.{H})),
++                .attn_conn = try loadWideConn(shards, &bld, lp, "attention", c.max_forget),
+                 .mixer = if (spec.mixer == .gdp) .{ .gdp = undefined } else .{ .dsa = undefined },
+                 .ffn_norm = null,
+                 .ffn_conn = null,
+@@ -424,73 +887,129 @@ pub const Model = struct {
+                     const kd = c.gdpKDim();
+                     const vd = c.gdpVDim();
+                     const od = c.gdpOutDim();
+-                    const wq = try shards.get(try fmt(&b, "layers.{d}.attention.wq.weight", .{ms}), .bf16, &.{ qd, H });
+-                    const wk = try shards.get(try fmt(&b, "layers.{d}.attention.wk.weight", .{ms}), .bf16, &.{ kd, H });
+-                    const wv = try shards.get(try fmt(&b, "layers.{d}.attention.wv.weight", .{ms}), .bf16, &.{ vd, H });
+-                    const wg = try shards.get(try fmt(&b, "layers.{d}.attention.wo_gate.weight", .{ms}), .bf16, &.{ od, H });
+-                    const wd = try shards.get(try fmt(&b, "layers.{d}.attention.w_decay.weight", .{ms}), .bf16, &.{ c.gdp_heads, H });
+-                    const wb = try shards.get(try fmt(&b, "layers.{d}.attention.w_beta.weight", .{ms}), .bf16, &.{ c.gdp_heads * c.gdp_householder, H });
+-                    const wo = try shards.get(try fmt(&b, "layers.{d}.attention.wo.weight", .{ms}), .bf16, &.{ H, od });
++                    const wq = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.q_proj", .{lp}) else try fmt(&b, "{s}.attention.wq", .{lp}), qd, H);
++                    const wk = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.k_proj", .{lp}) else try fmt(&b, "{s}.attention.wk", .{lp}), kd, H);
++                    const wv = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.v_proj", .{lp}) else try fmt(&b, "{s}.attention.wv", .{lp}), vd, H);
++                    const wg = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.o_gate_proj", .{lp}) else try fmt(&b, "{s}.attention.wo_gate", .{lp}), od, H);
++                    const wd = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.decay_proj", .{lp}) else try fmt(&b, "{s}.attention.w_decay", .{lp}), c.gdp_heads, H);
++                    const wb = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.beta_proj", .{lp}) else try fmt(&b, "{s}.attention.w_beta", .{lp}), c.gdp_heads * c.gdp_householder, H);
++                    const wo = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.o_proj", .{lp}) else try fmt(&b, "{s}.attention.wo", .{lp}), H, od);
++
++                    var conv_q_loc: TensorLoc = undefined;
++                    var conv_k_loc: TensorLoc = undefined;
++                    var conv_v_loc: TensorLoc = undefined;
++                    if (c.hf_keys) {
++                        if (shards.tensors.get(try fmt(&b, "{s}.mixer.conv1d.weight", .{lp}))) |fused_conv| {
++                            const qb: usize = @as(usize, qd) * c.gdp_conv * 2;
++                            const kb: usize = @as(usize, kd) * c.gdp_conv * 2;
++                            const vb: usize = @as(usize, vd) * c.gdp_conv * 2;
++                            if (fused_conv.bytes != qb + kb + vb) return error.TensorShape;
++                            conv_q_loc = fused_conv;
++                            conv_q_loc.bytes = qb;
++                            conv_q_loc.rank = 2;
++                            conv_q_loc.shape = .{ qd, c.gdp_conv, 1 };
++                            conv_k_loc = conv_q_loc;
++                            conv_k_loc.offset += qb;
++                            conv_k_loc.bytes = kb;
++                            conv_k_loc.shape[0] = kd;
++                            conv_v_loc = conv_q_loc;
++                            conv_v_loc.offset += qb + kb;
++                            conv_v_loc.bytes = vb;
++                            conv_v_loc.shape[0] = vd;
++                        } else {
++                            conv_q_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.mixer.q_conv1d", .{lp}), &.{ qd, c.gdp_conv });
++                            conv_k_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.mixer.k_conv1d", .{lp}), &.{ kd, c.gdp_conv });
++                            conv_v_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.mixer.v_conv1d", .{lp}), &.{ vd, c.gdp_conv });
++                        }
++                    } else {
++                        conv_q_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.attention.q_conv1d.weight", .{lp}), &.{ qd, c.gdp_conv });
++                        conv_k_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.attention.k_conv1d.weight", .{lp}), &.{ kd, c.gdp_conv });
++                        conv_v_loc = try getHalfOrBf16(shards, try fmt(&b, "{s}.attention.v_conv1d.weight", .{lp}), &.{ vd, c.gdp_conv });
++                    }
++                    const alog_loc = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.A_log", .{lp}) else try fmt(&b, "{s}.attention.decay.A_log", .{lp}), &.{c.gdp_heads});
++                    const dtb_loc = try getHalfOrBf16(shards, if (c.hf_keys) try fmt(&b, "{s}.mixer.dt_bias", .{lp}) else try fmt(&b, "{s}.attention.decay.dt_bias", .{lp}), &.{c.gdp_heads});
++                    const onorm_loc = if (c.hf_keys)
++                        (shards.tensors.get(try fmt(&b, "{s}.mixer.o_norm.weight", .{lp})) orelse try getHalfOrBf16(shards, try fmt(&b, "{s}.mixer.o_norm", .{lp}), &.{od}))
++                    else
++                        try getHalfOrBf16(shards, try fmt(&b, "{s}.attention.o_norm.weight", .{lp}), &.{od});
++
+                     blk.mixer.gdp = .{
+                         .qkvg_fused = undefined,
+                         .wo = undefined,
+-                        .conv_q = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.q_conv1d.weight", .{ms}), .bf16, &.{ qd, c.gdp_conv })),
+-                        .conv_k = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.k_conv1d.weight", .{ms}), .bf16, &.{ kd, c.gdp_conv })),
+-                        .conv_v = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.v_conv1d.weight", .{ms}), .bf16, &.{ vd, c.gdp_conv })),
+-                        .A_log = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.decay.A_log", .{ms}), .bf16, &.{c.gdp_heads})),
+-                        .dt_bias = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.decay.dt_bias", .{ms}), .bf16, &.{c.gdp_heads})),
+-                        .o_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.o_norm.weight", .{ms}), .bf16, &.{od})),
++                        .conv_q = try bld.rawTensor(conv_q_loc),
++                        .conv_k = try bld.rawTensor(conv_k_loc),
++                        .conv_v = try bld.rawTensor(conv_v_loc),
++                        .A_log = try bld.rawTensor(alog_loc),
++                        .dt_bias = try bld.rawTensor(dtb_loc),
++                        .o_norm = try bld.rawTensor(onorm_loc),
+                     };
+                     try bld.queueLbf11(&.{ wq, wk, wv, wg, wd, wb }, H, &blk.mixer.gdp.qkvg_fused);
+                     try bld.queueLbf11(&.{wo}, od, &blk.mixer.gdp.wo);
+                 },
+-                .dsa => try queueDsa(&c, try fmt(&b, "layers.{d}", .{ms}), spec.has_indexer, shards, &bld, &blk.mixer.dsa),
++                .dsa => try queueDsa(&c, lp, spec.has_indexer, shards, &bld, &blk.mixer.dsa),
+             }
+             switch (spec.ffn) {
+                 .none => {},
+                 .dense => {
+-                    const fs = spec.ffn_sub;
+-                    blk.ffn_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.ffn_norm.weight", .{fs}), .bf16, &.{H}));
+-                    blk.ffn_conn = try loadWideConn(shards, &bld, fs, "ffn", c.max_forget);
+-                    const w1 = try shards.get(try fmt(&b, "layers.{d}.ffn.ffn.w1.weight", .{fs}), .bf16, &.{ c.dense_inter, H });
+-                    const w2 = try shards.get(try fmt(&b, "layers.{d}.ffn.ffn.w2.weight", .{fs}), .bf16, &.{ H, c.dense_inter });
++                    var fp_buf: [160]u8 = undefined;
++                    const fp = if (c.hf_keys) lp else try fmt(&fp_buf, "layers.{d}", .{spec.ffn_sub});
++                    blk.ffn_norm = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.ffn_norm.weight", .{fp}), &.{H}));
++                    blk.ffn_conn = try loadWideConn(shards, &bld, fp, "ffn", c.max_forget);
++                    const w1 = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.ffn.w1", .{fp}) else try fmt(&b, "{s}.ffn.ffn.w1", .{fp}), c.dense_inter, H);
++                    const w2 = try resolveLinearItem(shards, if (c.hf_keys) try fmt(&b, "{s}.ffn.w2", .{fp}) else try fmt(&b, "{s}.ffn.ffn.w2", .{fp}), H, c.dense_inter);
+                     try bld.queueLbf11(&.{w1}, H, &blk.ffn.dense.w1);
+                     try bld.queueLbf11(&.{w2}, c.dense_inter, &blk.ffn.dense.w2);
+                 },
+                 .moe => {
+-                    const fs = spec.ffn_sub;
+-                    blk.ffn_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.ffn_norm.weight", .{fs}), .bf16, &.{H}));
+-                    blk.ffn_conn = try loadWideConn(shards, &bld, fs, "ffn", c.max_forget);
+-                    try queueMoe(gpa, d, &c, try fmt(&b, "layers.{d}", .{fs}), true, shards, &bld, &blk.ffn.moe);
++                    var fp_buf: [160]u8 = undefined;
++                    const fp = if (c.hf_keys) lp else try fmt(&fp_buf, "layers.{d}", .{spec.ffn_sub});
++                    blk.ffn_norm = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.ffn_norm.weight", .{fp}), &.{H}));
++                    blk.ffn_conn = try loadWideConn(shards, &bld, fp, "ffn", c.max_forget);
++                    try queueMoe(gpa, d, &c, fp, true, shards, &bld, &blk.ffn.moe);
+                 },
+             }
+             m.ready += 1;
+         }
+ 
+-        const emb = try shards.get("tok_embeddings.weight", .bf16, &.{ c.vocab, H });
+-        const frl = try shards.get("wide_residual_readout.read_logit", .bf16, &.{3});
+-        const frl_sc = wt.precomputeReadSc(try wt.readBf16x3(shards, frl));
+-        const fnorm = try shards.get("norm.weight", .bf16, &.{H});
+-        const lmh = try shards.get("output.weight", .bf16, &.{ c.vocab, H });
+         const v_half: u32 = c.vocab / 2;
+         const half_bytes: usize = @as(usize, v_half) * H * 2;
+-        var emb_lo_loc = emb;
+-        emb_lo_loc.bytes = half_bytes;
+-        emb_lo_loc.shape[0] = v_half;
+-        var emb_hi_loc = emb;
+-        emb_hi_loc.offset += half_bytes;
+-        emb_hi_loc.bytes = emb.bytes - half_bytes;
+-        emb_hi_loc.shape[0] = c.vocab - v_half;
+-        var lmh_lo_loc = lmh;
+-        lmh_lo_loc.bytes = half_bytes;
+-        lmh_lo_loc.shape[0] = v_half;
+-        var lmh_hi_loc = lmh;
+-        lmh_hi_loc.offset += half_bytes;
+-        lmh_hi_loc.bytes = lmh.bytes - half_bytes;
+-        lmh_hi_loc.shape[0] = c.vocab - v_half;
++        var tok_emb_lo: Ref = undefined;
++        var tok_emb_hi: Ref = undefined;
++        const emb_name = if (c.hf_keys) "model.language_model.embed_tokens.weight" else "tok_embeddings.weight";
++        if (shards.tensors.get(emb_name)) |emb| {
++            var emb_lo_loc = emb;
++            emb_lo_loc.bytes = half_bytes;
++            emb_lo_loc.shape[0] = v_half;
++            var emb_hi_loc = emb;
++            emb_hi_loc.offset += half_bytes;
++            emb_hi_loc.bytes = emb.bytes - half_bytes;
++            emb_hi_loc.shape[0] = c.vocab - v_half;
++            tok_emb_lo = try bld.rawTensor(emb_lo_loc);
++            tok_emb_hi = try bld.rawTensor(emb_hi_loc);
++        } else {
++            const tr_loc = shards.tensors.get("model.language_model.embed_tokens.trellis") orelse return error.MissingTensor;
++            const sg_loc = shards.tensors.get("model.language_model.embed_tokens.signs") orelse return error.MissingTensor;
++            const lo_sl = try bld.owned.allocSlice(half_bytes);
++            const hi_sl = try bld.owned.allocSlice(@as(usize, c.vocab - v_half) * H * 2);
++            tok_emb_lo = .{ .ptr = lo_sl.ptr };
++            tok_emb_hi = .{ .ptr = hi_sl.ptr };
++            bld.pending_embed = .{
++                .trellis = tr_loc,
++                .signs = sg_loc,
++                .lo_ptr = lo_sl.ptr,
++                .hi_ptr = hi_sl.ptr,
++                .vocab = c.vocab,
++                .v_half = v_half,
++                .dim = H,
++            };
++        }
++
++        const frl = try getHalfOrBf16(shards, if (c.hf_keys) "model.language_model.wide_residual_readout.read_logit" else "wide_residual_readout.read_logit", &.{3});
++        const frl_sc = wt.precomputeReadSc(try readHalfOrBf16x3(shards, frl));
++        const fnorm = try getHalfOrBf16(shards, if (c.hf_keys) "model.language_model.norm.weight" else "norm.weight", &.{H});
+         m.head = .{
+-            .tok_emb_lo = try bld.rawTensor(emb_lo_loc),
+-            .tok_emb_hi = try bld.rawTensor(emb_hi_loc),
++            .tok_emb_lo = tok_emb_lo,
++            .tok_emb_hi = tok_emb_hi,
+             .vocab_half = v_half,
+             .read_logit = try bld.rawTensor(frl),
+             .read_sc = frl_sc,
+@@ -498,31 +1017,63 @@ pub const Model = struct {
+             .lm_head_lo = undefined,
+             .lm_head_hi = undefined,
+         };
+-        try bld.queueLbf11(&.{lmh_lo_loc}, H, &m.head.lm_head_lo);
+-        try bld.queueLbf11(&.{lmh_hi_loc}, H, &m.head.lm_head_hi);
+ 
+-        if (opts.load_mtp and c.mtp != null) {
++        const lmh_base = if (c.hf_keys) "lm_head" else "output";
++        if (shards.tensors.get("lm_head.trellis") != null) {
++            const full_item = try resolveLinearItem(shards, "lm_head", c.vocab, H);
++            var lo_ex = full_item.exl3;
++            lo_ex.N_out = v_half;
++            lo_ex.nb_off = 0;
++            var hi_ex = full_item.exl3;
++            hi_ex.N_out = c.vocab - v_half;
++            hi_ex.nb_off = v_half >> 7;
++            try bld.queueLbf11(&.{.{ .exl3 = lo_ex }}, H, &m.head.lm_head_lo);
++            try bld.queueLbf11(&.{.{ .exl3 = hi_ex }}, H, &m.head.lm_head_hi);
++        } else {
++            const lmh = try getHalfOrBf16(shards, try fmt(&b, "{s}.weight", .{lmh_base}), &.{ c.vocab, H });
++            var lmh_lo_loc = lmh;
++            lmh_lo_loc.bytes = half_bytes;
++            lmh_lo_loc.shape[0] = v_half;
++            var lmh_hi_loc = lmh;
++            lmh_hi_loc.offset += half_bytes;
++            lmh_hi_loc.bytes = lmh.bytes - half_bytes;
++            lmh_hi_loc.shape[0] = c.vocab - v_half;
++            try bld.queueLbf11(&.{.{ .raw = lmh_lo_loc }}, H, &m.head.lm_head_lo);
++            try bld.queueLbf11(&.{.{ .raw = lmh_hi_loc }}, H, &m.head.lm_head_hi);
++        }
++
++        const has_mtp_tensors = if (c.hf_keys)
++            (shards.tensors.contains("mtp.pre_fc_norm_embedding.weight") and (shards.tensors.contains("mtp.fc.weight") or shards.tensors.contains("mtp.fc.trellis")))
++        else
++            shards.tensors.contains("mtp_norm_e.weight");
++
++        if (opts.load_mtp and c.mtp != null and has_mtp_tensors) {
++            const mtp_lp = if (c.hf_keys) "mtp.layers.0" else "mtp_layers.0";
+             m.mtp = .{
+-                .norm_e = try bld.rawTensor(try shards.get("mtp_norm_e.weight", .bf16, &.{H})),
+-                .norm_h = try bld.rawTensor(try shards.get("mtp_norm_h.weight", .bf16, &.{H})),
++                .norm_e = try bld.rawTensor(try getHalfOrBf16(shards, if (c.hf_keys) "mtp.pre_fc_norm_embedding.weight" else "mtp_norm_e.weight", &.{H})),
++                .norm_h = try bld.rawTensor(try getHalfOrBf16(shards, if (c.hf_keys) "mtp.pre_fc_norm_hidden.weight" else "mtp_norm_h.weight", &.{H})),
+                 .linear = undefined,
+-                .attn_norm = try bld.rawTensor(try shards.get("mtp_layers.0.attention_norm.weight", .bf16, &.{H})),
++                .attn_norm = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.attention_norm.weight", .{mtp_lp}), &.{H})),
+                 .dsa = undefined,
+-                .ffn_norm = try bld.rawTensor(try shards.get("mtp_layers.0.ffn_norm.weight", .bf16, &.{H})),
++                .ffn_norm = try bld.rawTensor(try getHalfOrBf16(shards, try fmt(&b, "{s}.ffn_norm.weight", .{mtp_lp}), &.{H})),
+                 .moe = undefined,
+-                .final_norm = try bld.rawTensor(try shards.get("mtp_norm.weight", .bf16, &.{H})),
++                .final_norm = try bld.rawTensor(try getHalfOrBf16(shards, if (c.hf_keys) "mtp.norm.weight" else "mtp_norm.weight", &.{H})),
+             };
+-            const ml = try shards.get("mtp_linear.weight", .bf16, &.{ H, 2 * H });
++            const ml = try resolveLinearItem(shards, if (c.hf_keys) "mtp.fc" else "mtp_linear", H, 2 * H);
+             try bld.queueLbf11(&.{ml}, 2 * H, &m.mtp.?.linear);
+-            try queueDsa(&c, "mtp_layers.0", true, shards, &bld, &m.mtp.?.dsa);
+-            try queueMoe(gpa, d, &c, "mtp_layers.0", false, shards, &bld, &m.mtp.?.moe);
++            const mtp_has_ix = if (c.hf_keys)
++                (shards.tensors.contains("mtp.layers.0.mixer.indexer_wq_b.weight") or shards.tensors.contains("mtp.layers.0.mixer.indexer_wq_b.trellis"))
++            else
++                true;
++            try queueDsa(&c, mtp_lp, mtp_has_ix, shards, &bld, &m.mtp.?.dsa);
++            try queueMoe(gpa, d, &c, mtp_lp, false, shards, &bld, &m.mtp.?.moe);
+         }
+ 
+         var h_stage = try HostBuffer.alloc(d, 64 * 1024 * 1024);
+         defer h_stage.free();
+         const cpu_stage = try gpa.alloc(u8, 64 * 1024 * 1024);
+         defer gpa.free(cpu_stage);
+-        try bld.executeRaw(shards, stream, h_stage, cpu_stage);
++        try bld.executeRaw(shards, k, stream, h_stage, cpu_stage);
+         try bld.executeLbf11(shards, k, stream, h_stage, cpu_stage);
+ 
+         // Slice fused LBF11 gate_down into zero-copy gate and down_proj views for prefill.
+@@ -535,7 +1086,6 @@ pub const Model = struct {
+             mtp.moe.down_proj = mtp.moe.gate_down_fused.sliceRows(c.experts, c.latent);
+         }
+         if (m.mtp != null or opts.build_shortlist) {
+-            // Build bit-exact LBF11 64K UTF-8 draft shortlist head + GPU LUT directly from output.weight halves.
+             const dv: usize = lbf11_mod.draft_len;
+             var d_draft = try DeviceBuffer.alloc(d, dv * H * 2);
+             defer d_draft.free();
+@@ -546,33 +1096,44 @@ pub const Model = struct {
+             m.head.draft_lut = built.lut;
+         }
+ 
++        // Now that all dense LBF11 + embeddings + draft shortlist are in VRAM, allocate & stream EXL3 routed experts
++        // hot-first into remaining VRAM and spill any trailing cold experts to UVA pinned host RAM.
++        try loadAllExl3Experts(gpa, d, &c, shards, k, stream, &bld, h_stage, cpu_stage, &m);
++
+         var vram: u64 = m.owned.bytes;
++        for (m.exl3_vram_slabs.items) |sb| vram += sb.len;
+         for (m.blocks[0..m.ready]) |blk| {
+             if (blk.ffn == .moe) vram += blk.ffn.moe.experts_lo.len + blk.ffn.moe.experts_hi.len;
+         }
+         if (m.mtp) |mtp| vram += mtp.moe.experts_lo.len + mtp.moe.experts_hi.len;
+         m.total_vram_bytes = vram;
+ 
+-        std.log.info("nemochonk_cuda: loaded bit-exact LBF11 dense/head + UTF8_64K + native MXFP4 into {d:.2} GiB VRAM ({d} dense slabs)", .{
++        std.log.info("nemochonk_cuda: loaded LBF11 dense/head + shortlist + experts into {d:.2} GiB VRAM (+ {d:.2} GiB pinned RAM)", .{
+             @as(f64, @floatFromInt(vram)) / @as(f64, 1024 * 1024 * 1024),
+-            m.owned.bufs.items.len,
++            @as(f64, @floatFromInt(m.total_host_pinned_bytes)) / @as(f64, 1024 * 1024 * 1024),
+         });
+         return m;
+     }
+ 
+     pub fn deinit(m: *Model) void {
+         if (m.mtp) |*mtp| {
++            if (mtp.moe.exl3) |*em| em.deinit(m.gpa);
+             mtp.moe.table.free();
+             mtp.moe.experts_hi.free();
+             mtp.moe.experts_lo.free();
+         }
+         for (m.blocks[0..m.ready]) |*blk| {
+             if (blk.ffn == .moe) {
++                if (blk.ffn.moe.exl3) |*em| em.deinit(m.gpa);
+                 blk.ffn.moe.table.free();
+                 blk.ffn.moe.experts_hi.free();
+                 blk.ffn.moe.experts_lo.free();
+             }
+         }
++        for (m.exl3_vram_slabs.items) |*sb| sb.free();
++        m.exl3_vram_slabs.deinit(m.gpa);
++        for (m.exl3_host_slabs.items) |*hb| hb.free();
++        m.exl3_host_slabs.deinit(m.gpa);
+         m.owned.deinit();
+         m.gpa.free(m.blocks);
+     }
+diff --git a/zig/src/families/nemochonk/cuda/weights_lbf11.zig b/zig/src/families/nemochonk/cuda/weights_lbf11.zig
+index a95f3d64..4b444697 100644
+--- a/zig/src/families/nemochonk/cuda/weights_lbf11.zig
++++ b/zig/src/families/nemochonk/cuda/weights_lbf11.zig
+@@ -15,6 +15,21 @@ const HostBuffer = cuda.HostBuffer;
+ const Shards = shards_mod.Shards;
+ const TensorLoc = shards_mod.TensorLoc;
+ const Ref = kernels.Ref;
++
++fn unpackSignBytesToFp16Bytes(packed_bytes: []const u8, out_bytes: []u8) void {
++    const n_words = packed_bytes.len / 2;
++    for (0..n_words) |w| {
++        const word = std.mem.readInt(u16, packed_bytes[w * 2 ..][0..2], .little);
++        for (0..16) |b| {
++            const neg = ((word >> @intCast(b)) & 1) == 1;
++            const fp16_bits: u16 = if (neg) 0xBC00 else 0x3C00;
++            const out_off = (w * 16 + b) * 2;
++            if (out_off + 2 <= out_bytes.len) {
++                std.mem.writeInt(u16, out_bytes[out_off..][0..2], fp16_bits, .little);
++            }
++        }
++    }
++}
+ const Lbf11Weight = kernels.Lbf11Weight;
+ const DenseWeight = kernels.DenseWeight;
+ const Owned = wt.Owned;
+@@ -113,32 +128,105 @@ pub const PackStage = struct {
+         };
+     }
+ 
+-    // Stream a single or fused BF16 dense matrix from shards into `d_tmp`, pack bit-exact LBF11 into `owned`.
+-    pub fn packFromShards(
++    // Stream or dequantize single/fused BF16, FP16, or EXL3 dense items from shards into `d_tmp`, pack bit-exact LBF11.
++    pub fn packItems(
+         ps: *PackStage,
+         owned: *Owned,
+         shards: *const Shards,
+-        items: []const TensorLoc,
++        items: []const wt.PackItem,
+         N: u32,
+         K: u32,
+         h_stage: HostBuffer,
+         cpu_stage: []u8,
+         d_tmp: DeviceBuffer,
++        d_exl3: ?DeviceBuffer,
++        cached_trellis_shard: *?u32,
++        cached_trellis_off: *u64,
+     ) !Lbf11Weight {
+         const cap = @min(h_stage.bytes.len, cpu_stage.len);
+-        var off: usize = 0;
+-        for (items) |loc| {
+-            var done: usize = 0;
+-            while (done < loc.bytes) {
+-                const ch = @min(cap, loc.bytes - done);
+-                try shards.readRange(loc.shard, loc.offset + done, cpu_stage[0..ch]);
+-                try ps.stream.synchronize();
+-                @memcpy(h_stage.bytes[0..ch], cpu_stage[0..ch]);
+-                try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(d_tmp.ptr + off + done, h_stage.bytes.ptr, ch, ps.stream.handle), "cuMemcpyHtoDAsync");
+-                done += ch;
++        var row_off: u32 = 0;
++        for (items) |item| {
++            const dst_off: usize = @as(usize, row_off) * K * 2;
++            const dst_ref = Ref{ .ptr = d_tmp.ptr + dst_off };
++            switch (item) {
++                .raw => |loc| {
++                    var done: usize = 0;
++                    while (done < loc.bytes) {
++                        const ch = @min(cap, loc.bytes - done);
++                        try shards.readRange(loc.shard, loc.offset + done, cpu_stage[0..ch]);
++                        try ps.stream.synchronize();
++                        @memcpy(h_stage.bytes[0..ch], cpu_stage[0..ch]);
++                        try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(dst_ref.ptr + done, h_stage.bytes.ptr, ch, ps.stream.handle), "cuMemcpyHtoDAsync");
++                        done += ch;
++                    }
++                    if (loc.dtype == .f16) {
++                        try ps.k.f16ToBf16(ps.stream, dst_ref, dst_ref, loc.shape[0] * K);
++                    }
++                    try ps.stream.synchronize();
++                    row_off += loc.shape[0];
++                },
++                .exl3 => |ex| {
++                    const dex = d_exl3 orelse return error.MissingExl3Scratch;
++                    const t_aligned = (ex.trellis.bytes + 255) & ~@as(usize, 255);
++                    const su_aligned = (@as(usize, K) * 2 + 255) & ~@as(usize, 255);
++                    const p_trellis = dex.ptr;
++                    const p_suh = p_trellis + t_aligned;
++                    const p_svh = p_suh + su_aligned;
++
++                    if (cached_trellis_shard.* == null or cached_trellis_shard.*.? != ex.trellis.shard or cached_trellis_off.* != ex.trellis.offset) {
++                        var done: usize = 0;
++                        while (done < ex.trellis.bytes) {
++                            const ch = @min(cap, ex.trellis.bytes - done);
++                            try shards.readRange(ex.trellis.shard, ex.trellis.offset + done, cpu_stage[0..ch]);
++                            try ps.stream.synchronize();
++                            @memcpy(h_stage.bytes[0..ch], cpu_stage[0..ch]);
++                            try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(p_trellis + done, h_stage.bytes.ptr, ch, ps.stream.handle), "cuMemcpyHtoDAsync");
++                            done += ch;
++                        }
++                        cached_trellis_shard.* = ex.trellis.shard;
++                        cached_trellis_off.* = ex.trellis.offset;
++                    }
++
++                    // Upload suh [K] fp16 (unpacking .su packed bitfield if needed)
++                    const su_bytes: usize = @as(usize, K) * 2;
++                    try shards.readRangeSingle(ex.suh.shard, ex.suh.offset, cpu_stage[0..ex.suh.bytes]);
++                    try ps.stream.synchronize();
++                    if (ex.su_packed) {
++                        unpackSignBytesToFp16Bytes(cpu_stage[0..ex.suh.bytes], h_stage.bytes[0..su_bytes]);
++                    } else {
++                        @memcpy(h_stage.bytes[0..su_bytes], cpu_stage[0..su_bytes]);
++                    }
++                    try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(p_suh, h_stage.bytes.ptr, su_bytes, ps.stream.handle), "cuMemcpyHtoDAsync");
++
++                    // Upload svh [N_total] fp16
++                    const sv_bytes: usize = @as(usize, ex.N_total) * 2;
++                    try shards.readRangeSingle(ex.svh.shard, ex.svh.offset, cpu_stage[0..ex.svh.bytes]);
++                    try ps.stream.synchronize();
++                    if (ex.sv_packed) {
++                        unpackSignBytesToFp16Bytes(cpu_stage[0..ex.svh.bytes], h_stage.bytes[0..sv_bytes]);
++                    } else {
++                        @memcpy(h_stage.bytes[0..sv_bytes], cpu_stage[0..sv_bytes]);
++                    }
++                    try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(p_svh, h_stage.bytes.ptr, sv_bytes, ps.stream.handle), "cuMemcpyHtoDAsync");
++
++                    try ps.k.exl3DequantLinearBf16(
++                        ps.stream,
++                        .{ .ptr = p_trellis },
++                        .{ .ptr = p_suh },
++                        .{ .ptr = p_svh },
++                        dst_ref,
++                        K,
++                        ex.N_out,
++                        ex.N_total,
++                        ex.nb_off,
++                        ex.k2,
++                    );
++                    try ps.stream.synchronize();
++                    row_off += ex.N_out;
++                },
+             }
+-            off += loc.bytes;
+         }
++        std.debug.assert(row_off == N);
+         return ps.packFromDevice(owned, Ref.fromBuf(d_tmp), N, K);
+     }
+ 
+diff --git a/zig/tests/nemochonk/check_cuda.zig b/zig/tests/nemochonk/check_cuda.zig
+index 925b7333..11135e31 100644
+--- a/zig/tests/nemochonk/check_cuda.zig
++++ b/zig/tests/nemochonk/check_cuda.zig
+@@ -413,6 +413,8 @@ pub fn main(init: std.process.Init) !void {
+     var graphs = nc.forward.GraphCache{ .enabled = true };
+     defer graphs.deinit();
+ 
++    const has_golden = !std.mem.eql(u8, golden_path, "-") and !std.mem.eql(u8, golden_path, "none");
++    if (has_golden) {
+     const gbytes = try std.Io.Dir.cwd().readFileAlloc(io, golden_path, gpa, .limited(64 << 20));
+     defer gpa.free(gbytes);
+     var off: usize = 0;
+@@ -540,12 +542,14 @@ pub fn main(init: std.process.Init) !void {
+         n_match += 1;
+     };
+     std.debug.print("  Ref greedy: {any}\n  Got greedy: {any}\n  Exact match: {d}/{d}\n", .{ ref_greedy, got_greedy, n_match, ref_greedy.len });
++    }
+ 
+     {
++        const seed_ids = [_]u32{ 1, 3, 19089, 1263, 21867, 1044, 179567, 33329, 85249, 4087, 57282, 1292, 216596, 4781, 1586, 42378 };
+         const pf_len: u32 = 1024;
+         const pf_ids = try gpa.alloc(u32, pf_len);
+         defer gpa.free(pf_ids);
+-        for (pf_ids, 0..) |*id, i| id.* = prompt[i % prompt.len];
++        for (pf_ids, 0..) |*id, i| id.* = seed_ids[i % seed_ids.len];
+ 
+         try state.reset(0, stream.handle);
+         try sc.load(&state, &.{.{ .slot = 0, .rows = pf_len, .commit = true }}, pf_ids, stream);
+@@ -565,7 +569,9 @@ pub fn main(init: std.process.Init) !void {
+ 
+     try prof.checkPrefillMmaParity(gpa, &model, &k, &state, &sc, stream);
+     try prof.runPrefillAndVerifySuite(gpa, io, &model, &k, &state, &sc, &graphs, stream);
+-    try prof.runComponentProfile(gpa, io, &model, &k, &state, &sc, stream);
++    if (!model.c.exl3_quant) {
++        try prof.runComponentProfile(gpa, io, &model, &k, &state, &sc, stream);
++    }
+ 
+     if (bench_toks > 2) {
+         var df2: ?*nc.dflash2.Drafter = null;

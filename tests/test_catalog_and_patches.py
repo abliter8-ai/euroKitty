@@ -1,0 +1,36 @@
+"""Catalog schema, Phase 1/2 split, PEFT LoRA parity, and patch digest checks."""
+
+import copy
+import pytest
+
+from eurokitty.catalog import load_catalog, phase1_engines, phase2_engines, verify_bundled_patches
+
+
+def test_catalog_phases_match_plan() -> None:
+    cat = load_catalog()
+    p1 = set(phase1_engines(cat))
+    p2 = set(phase2_engines(cat))
+    assert p1 == {"faf", "crucible", "basalt", "strata", "tensorfold", "llamacpp"}
+    assert p2 == {"hyperflare", "apple_silicon_metal"}
+
+
+def test_all_exl3_tiers_have_paired_peft_loras() -> None:
+    cat = load_catalog()
+    repos = cat["huggingface_repos"]
+    for bpw in ("2.18bpw", "3.02bpw", "3.16bpw"):
+        assert f"exl3_{bpw}" in repos
+        lora = repos[f"peft_lora_{bpw}"]
+        assert lora["repo_id"].endswith(f"{bpw}-Abliteration-LoRA")
+        assert len(lora["adapter_sha256"]) == 64
+
+
+def test_bundled_patches_verify_and_detect_tampering() -> None:
+    cat = load_catalog()
+    digests = verify_bundled_patches(cat)
+    assert len(digests) == 5
+
+    tampered = copy.deepcopy(cat)
+    first_key = next(iter(tampered["bundled_patches"]))
+    tampered["bundled_patches"][first_key]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_bundled_patches(tampered)

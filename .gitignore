@@ -18,8 +18,8 @@ build/
 *.key
 
 # Downloaded engines, weights & runtime artifacts
-models/
-engines/
+/models/
+/engines/
 .eurokitty/
 *.basalt
 *.gguf

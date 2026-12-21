@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-21",
+  "bundled_patches": {
+    "patches/tensorfold/tensorfold_nemochonk_exl3.patch": {
+      "sha256": "a66bacb4c0b13f318b7d7abc1eac4db51c2637b7a044eef8a9495b96aa763c53",
+      "bytes": 146270
+    },
+    "patches/tensorfold/tensorfold-nemochonk-lora.patch": {
+      "sha256": "293892b1a7dfa344befaf160074ef33a99f6e525e08203dc413ec33f7dbd1b8a",
+      "bytes": 9368
+    },
+    "patches/strata/strata-nemochonk-exl3.patch": {
+      "sha256": "b2007b9b68f203dafba1f1d7fe7dbc177bf271fac23e8521d9408331ddd61069",
+      "bytes": 77493
+    },
+    "patches/strata/pack_exl3.py": {
+      "sha256": "d53898b23cac924a9a0e3729fa4739d6be992b1eb4ab3c6cf950a6bfdc29e493",
+      "bytes": 8672
+    },
+    "patches/strata/public_expert_counts.tsv": {
+      "sha256": "7f26a5df684e9f59e0891e0fa1c7af1d8b5fd83cfd908332bff6d07e91054c3a",
+      "bytes": 161443
+    }
+  },
+  "engines": {
+    "faf": {
+      "phase": 1,
+      "status": "active",
+      "license": "AGPL-3.0",
+      "repo_url": "https://github.com/Cheblan/faf.git",
+      "release_tag": "2.1.0",
+      "oci_image": "ghcr.io/cheblan/faf:2.1.0",
+      "binary_default": "faf-server",
+      "supported_quants": ["speedy_ht4"],
+      "default_quant": "speedy_ht4",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "engine-flag",
+      "summary": "AMD Strix Halo gfx1151 native engine with vision.faf and depth-2 MTP"
+    },
+    "crucible": {
+      "phase": 1,
+      "status": "active",
+      "license": "Apache-2.0",
+      "repo_url": "https://github.com/jaedync/crucible-strix-halo.git",
+      "upstream_release": {
+        "tag": "v0.51.4",
+        "asset": "crucible-v0.51.4-linux-x86_64-gfx1151.tar.gz",
+        "url": "https://github.com/jaedync/crucible-strix-halo/releases/download/v0.51.4/crucible-v0.51.4-linux-x86_64-gfx1151.tar.gz",
+        "sha256sums_url": "https://github.com/jaedync/crucible-strix-halo/releases/download/v0.51.4/SHA256SUMS"
+      },
+      "c4_fork": {
+        "repo_url": "https://github.com/abliter8-ai/crucible-strix-halo.git",
+        "branch": "abliter8/gsq-rco-v050",
+        "commit": "587ea47537ef774ce1265c0a00291be80a6d963b"
+      },
+      "supported_quants": ["c4", "stock-s125"],
+      "default_quant": "c4",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "sidecar-request",
+      "summary": "AMD Strix Halo gfx1151 engine with C4 dense overlay, s125 MTP, and BF16 vision"
+    },
+    "basalt": {
+      "phase": 1,
+      "status": "active",
+      "license": "MIT",
+      "repo_url": "https://github.com/abliter8-ai/basalt.git",
+      "pinned_commit": "d801dcab62dd94ed7f4429b97d84691cc2f74a41",
+      "supported_quants": ["2.18bpw", "3.02bpw", "3.16bpw"],
+      "default_quant": "3.16bpw",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "sidecar-request",
+      "summary": "Native EXL3 Blackwell runtime (sm_120/sm_121) with 5-draft MTP, Pixtral vision, and per-request --ablate"
+    },
+    "strata": {
+      "phase": 1,
+      "status": "active",
+      "license": "MIT",
+      "repo_url": "https://github.com/abliter8-ai/Strata.git",
+      "pinned_commit": "1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2",
+      "supported_quants": ["2.18bpw"],
+      "default_quant": "2.18bpw",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "peft-lora-repack",
+      "summary": "Dynamic LRU VRAM expert-pool engine for RTX 3090/4090 (sm_86/sm_89) and Radeon dGPUs"
+    },
+    "tensorfold": {
+      "phase": 1,
+      "status": "active",
+      "license": "Apache-2.0",
+      "repo_url": "https://github.com/ashhart/TensorFold.git",
+      "pinned_commit": "324472fbd5eb5c140493b6a5072267a04631f783",
+      "supported_quants": ["2.18bpw", "3.02bpw", "3.16bpw"],
+      "default_quant": "3.16bpw",
+      "supports_vision": false,
+      "supports_ablation": true,
+      "ablation_mode": "peft-lora",
+      "summary": "CUDA mixed-width EXL3 engine for 48-96 GB workstations and UVA spillover with s125 or DFlash2"
+    },
+    "llamacpp": {
+      "phase": 1,
+      "status": "active",
+      "license": "MIT",
+      "repo_url": "https://github.com/ggml-org/llama.cpp.git",
+      "supported_quants": ["mix-d200"],
+      "default_quant": "mix-d200",
+      "supports_vision": true,
+      "supports_ablation": false,
+      "ablation_mode": "none",
+      "summary": "Universal CUDA, Vulkan, and CPU GGUF fallback with BF16 Pixtral projector"
+    },
+    "hyperflare": {
+      "phase": 2,
+      "status": "phase2",
+      "license": "Apache-2.0",
+      "repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+      "supported_quants": ["w4a16-fp8"],
+      "default_quant": "w4a16-fp8",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "steering-v2",
+      "summary": "Blackwell CuTe-DSL b12x / Helios server and multi-GPU TP=2 once IP-585 upstream PRs merge"
+    },
+    "apple_silicon_metal": {
+      "phase": 2,
+      "status": "phase2",
+      "license": "Apache-2.0",
+      "repo_url": "https://github.com/ashhart/TensorFold.git",
+      "supported_quants": ["3.02bpw", "2.18bpw"],
+      "default_quant": "3.02bpw",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "peft-lora",
+      "summary": "Apple Silicon Metal native NemoChonk mixed-width kernel target"
+    }
+  },
+  "huggingface_repos": {
+    "base_model": {
+      "repo_id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "main",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "faf": {
+      "repo_id": "abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf",
+      "revision": "main",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "crucible": {
+      "repo_id": "abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc",
+      "revision": "main",
+      "draft_s125_sha256": "bf401d55587c730d04a89aadeac1d36f96f7ec5501fdc7395885f8bb63069132",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "basalt": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt",
+      "revision": "main",
+      "files": {
+        "2.18bpw": {
+          "filename": "nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt",
+          "sha256": "505e31cb360585e20dacdd3f087046aee4d8fea56a297b3360ef6f0a19065246"
+        },
+        "3.02bpw": {
+          "filename": "nemochonk-nano-gsq-rco-exl3-3.02bpw.basalt",
+          "sha256": "52e35e1f01ff16b6a5f4cadafaa80bad40a2909927e1fc3329ee7112914fcdfb"
+        },
+        "3.16bpw": {
+          "filename": "nemochonk-nano-gsq-rco-exl3-3.16bpw.basalt",
+          "sha256": "7eee1fb0c62f72b8c9205ad4687b69f06c79bd6c5d016898057498470ecae5a8"
+        }
+      },
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "exl3_2.18bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw",
+      "revision": "6b5cbeb2998352c3156d1f7d18807d3f2651e5af",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "exl3_3.02bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw",
+      "revision": "main",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "exl3_3.16bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw",
+      "revision": "main",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "peft_lora_2.18bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw-Abliteration-LoRA",
+      "revision": "main",
+      "adapter_sha256": "cf424f86c1bb894b36d52171aa18c5447699f7bbbac1ce51c575965109512fda",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "peft_lora_3.02bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA",
+      "revision": "main",
+      "adapter_sha256": "d005b4a570483439d92ffaa0f6a7ec5c0114e5d0b03ec532728b72292d8eff77",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "peft_lora_3.16bpw": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw-Abliteration-LoRA",
+      "revision": "main",
+      "adapter_sha256": "9f938f46622d08ef85eb5c1e6b8b430b13369d0a529095a67852e1c38b0e5cf4",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "strata_vision": {
+      "repo_id": "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+      "revision": "main",
+      "filename": "NemoChonk-Nano-95B-A7B-Vision.strata",
+      "sha256": "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "dflash2": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw",
+      "revision": "main",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "sidecar_ablit": {
+      "repo_id": "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
+      "revision": "ebe02149e9b716be26b00563031bbeed35c69ba2",
+      "filename": "abliteration_edit.safetensors",
+      "sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "gguf": {
+      "repo_id": "abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO",
+      "revision": "main",
+      "gguf_file": "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mix-d200.gguf",
+      "mmproj_file": "Mistral-NanoChonk-95B-A7B-GSQ-RCO-mmproj-BF16.gguf",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    }
+  }
+}

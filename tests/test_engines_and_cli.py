@@ -1,0 +1,180 @@
+"""Engine plan generation, CLI dry-run, doctor, and adapter view tests."""
+
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import pytest
+
+from eurokitty.catalog import load_catalog
+from eurokitty.cli import main as cli_main
+from eurokitty.detect import AmdGpu, HardwareProfile, NvidiaGpu
+from eurokitty.doctor import build_split_color_png, run_doctor
+from eurokitty.engines import ENGINE_BUILDERS
+from eurokitty.engines.base import materialise_install
+from eurokitty.weights import build_tensorfold_ablit_view, verify_sha256sums
+
+
+def _hw_for_engine(engine: str) -> HardwareProfile:
+    if engine in ("faf", "crucible"):
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            ram_gib=128.0,
+            free_disk_gib=400.0,
+            amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=65536, is_apu=True)],
+        )
+    if engine == "basalt":
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            ram_gib=64.0,
+            free_disk_gib=400.0,
+            nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+        )
+    if engine == "strata":
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            ram_gib=30.7,
+            free_disk_gib=400.0,
+            nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 3090", vram_mib=24576, compute_cap="8.6")],
+        )
+    if engine == "tensorfold":
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            ram_gib=128.0,
+            free_disk_gib=400.0,
+            nvidia_gpus=[NvidiaGpu(name="NVIDIA RTX PRO 6000", vram_mib=97887, compute_cap="12.0")],
+        )
+    return HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+    )
+
+
+@pytest.mark.parametrize("engine", sorted(ENGINE_BUILDERS))
+def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw = _hw_for_engine(engine)
+    plan = ENGINE_BUILDERS[engine](hw=hw, catalog=cat, prefix=tmp_path, ablate=True, vision=True)
+    res = materialise_install(plan, dry_run=True, install_systemd=True)
+    assert res["dry_run"] is True
+    assert len(res["download_steps"]) >= 1
+    assert "exec " in res["serve_script"]
+    assert "ExecStart=" in res["systemd_unit"]
+    flat = " ".join(res["serve_script"].replace("\\\n", " ").split())
+
+    if engine == "basalt":
+        assert "--vision dynamic" in flat
+        assert "--kv fp8" in flat
+        assert "--spec 6" in flat
+        assert "--ablate-mode request" in flat
+    elif engine == "strata":
+        assert "--ctx 262144" in flat
+        assert "--vision-mode gpu" in flat
+        assert "NCX_EXL3_COUNTS=" in flat
+        assert "pack_exl3.py" in res["post_steps"][0]
+    elif engine == "tensorfold":
+        assert "tensorfold-nemochonk-lora.patch" in res["engine_steps"][0]
+        assert "build_tensorfold_ablit_view" in res["post_steps"][0]
+        assert "--mtp-depth 2" in flat
+    elif engine == "faf":
+        conf = next(iter(res["config_files"].values()))
+        assert "vision = on" in conf
+        assert "--uncensor" in flat
+        assert any("tekken.json" in s for s in res["download_steps"])
+    elif engine == "crucible":
+        assert "--vision" in flat
+        assert "--draft-overlay" in flat
+        assert "--ablate-mode request" in flat
+    elif engine == "llamacpp":
+        assert "GGML_CUDA_MMQ_PREC=q8" in flat
+        assert "--mmproj" in flat
+        assert "--n-cpu-moe 30" in flat
+
+
+def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
+    cat = load_catalog()
+    with pytest.raises(ValueError, match="2.18bpw"):
+        ENGINE_BUILDERS["strata"](hw=_hw_for_engine("strata"), catalog=cat, prefix=tmp_path, quant="3.16bpw")
+
+
+def test_sha256sums_and_tensorfold_view(tmp_path: Path) -> None:
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    payload = b"test-payload-bytes"
+    (weights / "model-00001.safetensors").write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (weights / "SHA256SUMS").write_text(f"{digest}  model-00001.safetensors\n", encoding="utf-8")
+    assert verify_sha256sums(weights) == ["model-00001.safetensors"]
+
+    (weights / "SHA256SUMS").write_text(("0" * 64) + "  model-00001.safetensors\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_sha256sums(weights)
+
+    # Test build_tensorfold_ablit_view with minimal valid safetensors header
+    idx = {"metadata": {"total_size": 100}, "weight_map": {"model.language_model.embed_tokens.weight": "model-00001.safetensors"}}
+    (weights / "model.safetensors.index.json").write_text(json.dumps(idx), encoding="utf-8")
+
+    lora = tmp_path / "lora"
+    lora.mkdir()
+    st_hdr = json.dumps({"base_model.model.x.lora_A.weight": {"dtype": "BF16", "shape": [3, 4], "data_offsets": [0, 24]}}).encode("utf-8")
+    (lora / "adapter_model.safetensors").write_bytes(struct.pack("<Q", len(st_hdr)) + st_hdr + b"\x00" * 24)
+
+    out_view = build_tensorfold_ablit_view(weights, lora, tmp_path / "view")
+    merged = json.loads((out_view / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert merged["weight_map"]["base_model.model.x.lora_A.weight"] == "adapter_model.safetensors"
+    assert merged["metadata"]["total_size"] == 124
+    assert (out_view / "adapter_model.safetensors").is_symlink()
+
+
+def test_doctor_and_cli_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert len(build_split_color_png()) > 32
+    assert cli_main(["catalog"]) == 0
+    out = capsys.readouterr().out
+    assert "Phase 1 Engines" in out and "strata" in out and "hyperflare" in out
+
+    # Offline doctor on empty prefix fails gracefully
+    rep = run_doctor(str(tmp_path))
+    assert rep["passed"] is False
+
+    # Write fake binary + non-dry install using dry plan structure
+    fake_bin = tmp_path / "fake-llama"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    assert cli_main(["install", "--engine", "llamacpp", "--prefix", str(tmp_path), "--dry-run", "--yes"]) == 0
+    assert "DRY RUN" in capsys.readouterr().out
+
+    # Test real serve launcher creation via materialise_install with zero commands
+    cat = load_catalog()
+    plan = ENGINE_BUILDERS["basalt"](hw=_hw_for_engine("basalt"), catalog=cat, prefix=tmp_path, ablate=False, vision=False)
+    # Swap engine_install_cmds / downloads empty for clean offline execution test
+    offline_plan = type(plan)(
+        engine=plan.engine,
+        quant=plan.quant,
+        prefix=str(tmp_path),
+        downloads=(),
+        engine_install_cmds=(),
+        post_download_cmds=(),
+        serve=type(plan.serve)(
+            binary=str(fake_bin),
+            args=plan.serve.args,
+            env=plan.serve.env,
+            cwd=str(tmp_path),
+            work_dir=str(tmp_path / "run"),
+            health_url=plan.serve.health_url,
+            served_model_id=plan.serve.served_model_id,
+            vision_enabled=False,
+        ),
+    )
+    materialise_install(offline_plan, dry_run=False, install_systemd=False)
+    assert cli_main(["serve", "--prefix", str(tmp_path), "--dry-run"]) == 0
+    serve_flat = " ".join(capsys.readouterr().out.replace("\\\n", " ").split())
+    assert "--vision off" in serve_flat
+    assert cli_main(["doctor", "--prefix", str(tmp_path)]) == 0

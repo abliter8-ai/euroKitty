@@ -1,0 +1,495 @@
+"""Hardware probing and ranking of Phase 1 engines and quantizations."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import os
+import platform
+import re
+import shutil
+import subprocess
+from typing import Any
+
+
+@dataclass(frozen=True)
+class NvidiaGpu:
+    name: str
+    vram_mib: int
+    compute_cap: str  # e.g. "12.0", "12.1", "8.6"
+
+    @property
+    def sm_tag(self) -> str:
+        parts = self.compute_cap.strip().split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return f"sm_{parts[0]}{parts[1]}"
+        return f"sm_{re.sub(r'[^0-9]', '', self.compute_cap)}"
+
+    @property
+    def sm_num(self) -> int:
+        parts = self.compute_cap.strip().split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return int(parts[0]) * 10 + int(parts[1])
+        digits = re.sub(r"[^0-9]", "", self.compute_cap)
+        return int(digits) if digits else 0
+
+    @property
+    def vram_gib(self) -> float:
+        return round(self.vram_mib / 1024.0, 2)
+
+
+@dataclass(frozen=True)
+class AmdGpu:
+    name: str
+    arch: str  # e.g. "gfx1151", "gfx1201"
+    vram_mib: int = 0
+    is_apu: bool = False
+
+    @property
+    def vram_gib(self) -> float:
+        return round(self.vram_mib / 1024.0, 2)
+
+
+@dataclass(frozen=True)
+class AppleSiliconInfo:
+    chip: str
+    unified_ram_gib: float
+
+
+@dataclass
+class HardwareProfile:
+    os_name: str
+    arch: str
+    ram_gib: float
+    free_disk_gib: float
+    nvidia_gpus: list[NvidiaGpu] = field(default_factory=list)
+    amd_gpus: list[AmdGpu] = field(default_factory=list)
+    apple_silicon: AppleSiliconInfo | None = None
+    has_vulkan: bool = False
+
+    @property
+    def total_nvidia_vram_gib(self) -> float:
+        return round(sum(g.vram_mib for g in self.nvidia_gpus) / 1024.0, 2)
+
+    @property
+    def max_nvidia_vram_gib(self) -> float:
+        if not self.nvidia_gpus:
+            return 0.0
+        return round(max(g.vram_mib for g in self.nvidia_gpus) / 1024.0, 2)
+
+    @property
+    def is_strix_halo(self) -> bool:
+        return any(g.arch.lower() == "gfx1151" for g in self.amd_gpus)
+
+    @property
+    def is_dgx_spark(self) -> bool:
+        if any(g.sm_num == 121 or "GB10" in g.name.upper() for g in self.nvidia_gpus):
+            return True
+        return False
+
+    @property
+    def hardware_class(self) -> str:
+        if self.is_strix_halo:
+            return "strix_halo"
+        if self.is_dgx_spark:
+            return "dgx_spark"
+        if self.nvidia_gpus:
+            max_sm = max(g.sm_num for g in self.nvidia_gpus)
+            if self.max_nvidia_vram_gib >= 44.0 or (len(self.nvidia_gpus) > 1 and self.total_nvidia_vram_gib >= 44.0):
+                return "nvidia_workstation"
+            if max_sm >= 120:
+                return "blackwell_dgpu"
+            return "nvidia_dgpu"
+        if self.amd_gpus:
+            return "amd_radeon_dgpu"
+        if self.apple_silicon is not None:
+            return "apple_silicon"
+        return "cpu_or_vulkan"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "os_name": self.os_name,
+            "arch": self.arch,
+            "ram_gib": self.ram_gib,
+            "free_disk_gib": self.free_disk_gib,
+            "hardware_class": self.hardware_class,
+            "nvidia_gpus": [
+                {**asdict(g), "sm_tag": g.sm_tag, "vram_gib": g.vram_gib}
+                for g in self.nvidia_gpus
+            ],
+            "amd_gpus": [{**asdict(g), "vram_gib": g.vram_gib} for g in self.amd_gpus],
+            "apple_silicon": asdict(self.apple_silicon) if self.apple_silicon else None,
+            "has_vulkan": self.has_vulkan,
+        }
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    rank: int
+    engine: str
+    quant: str
+    reason: str
+    vision_default: bool = True
+    drafter_default: str | None = None
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Phase2Notice:
+    engine: str
+    title: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_nvidia_smi(output: str) -> list[NvidiaGpu]:
+    gpus: list[NvidiaGpu] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        name, mem_str, cc = parts[0], parts[1], parts[2]
+        m_num = re.search(r"(\d+)", mem_str)
+        vram_mib = int(m_num.group(1)) if m_num else 0
+        gpus.append(NvidiaGpu(name=name, vram_mib=vram_mib, compute_cap=cc))
+    return gpus
+
+
+def parse_nvidia_dgx_spark_mem(mem_gib: float, nvidia_gpus: list[NvidiaGpu]) -> list[NvidiaGpu]:
+    """nvidia-smi reports '[N/A]' memory on GB10 UMA systems; synthesize effective pool."""
+    updated: list[NvidiaGpu] = []
+    for gpu in nvidia_gpus:
+        if gpu.vram_mib == 0 and (gpu.sm_num == 121 or "GB10" in gpu.name.upper()):
+            updated.append(
+                NvidiaGpu(
+                    name=gpu.name,
+                    vram_mib=int(round(mem_gib * 1024)),
+                    compute_cap=gpu.compute_cap,
+                )
+            )
+        else:
+            updated.append(gpu)
+    return updated
+
+
+def parse_rocminfo(output: str) -> list[AmdGpu]:
+    """Extract AMD GPU agents (skipping CPU agents) from `rocminfo` text."""
+    gpus: list[AmdGpu] = []
+    blocks = re.split(r"Agent\s+\d+", output)
+    for blk in blocks[1:]:
+        if "Device Type:" in blk and not re.search(r"Device Type:\s*GPU", blk):
+            continue
+        name_m = re.search(r"Marketing Name:\s*(.+)", blk)
+        gfx_m = re.search(r"Name:\s*(gfx[0-9a-fA-F]+)", blk)
+        if not gfx_m:
+            continue
+        arch = gfx_m.group(1).strip().lower()
+        name = name_m.group(1).strip() if name_m else f"AMD Radeon ({arch})"
+        mem_m = re.search(r"Size:\s*(\d+)\s*(?:\(|KB|MiB|MB)", blk)
+        vram_mib = 0
+        if mem_m:
+            kb = int(mem_m.group(1))
+            vram_mib = kb // 1024 if kb > 65536 else kb
+        gpus.append(AmdGpu(name=name, arch=arch, vram_mib=vram_mib, is_apu=(arch == "gfx1151")))
+    return gpus
+
+
+def parse_meminfo(output: str) -> float:
+    m = re.search(r"MemTotal:\s*(\d+)\s*kB", output)
+    if not m:
+        return 0.0
+    return round(int(m.group(1)) / (1024.0 * 1024.0), 2)
+
+
+def _run_text(cmd: list[str], timeout: float = 5.0) -> str:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def detect_hardware(prefix_path: str | None = None) -> HardwareProfile:
+    os_name = platform.system() or "Linux"
+    machine = platform.machine().lower()
+    arch_map = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
+    arch = arch_map.get(machine, machine)
+
+    ram_gib = 0.0
+    apple_info: AppleSiliconInfo | None = None
+    if os_name == "Linux" and os.path.isfile("/proc/meminfo"):
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            ram_gib = parse_meminfo(fh.read())
+    elif os_name == "Darwin":
+        mem_bytes = _run_text(["sysctl", "-n", "hw.memsize"]).strip()
+        if mem_bytes.isdigit():
+            ram_gib = round(int(mem_bytes) / (1024.0 ** 3), 2)
+        if arch == "aarch64":
+            brand = _run_text(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or "Apple Silicon"
+            apple_info = AppleSiliconInfo(chip=brand, unified_ram_gib=ram_gib)
+
+    probe_dir = os.path.expanduser(prefix_path or "~")
+    if not os.path.exists(probe_dir):
+        probe_dir = os.path.expanduser("~")
+    free_disk_gib = round(shutil.disk_usage(probe_dir).free / (1024.0 ** 3), 2)
+
+    nvidia_gpus: list[NvidiaGpu] = []
+    if shutil.which("nvidia-smi"):
+        out = _run_text(
+            ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"]
+        )
+        nvidia_gpus = parse_nvidia_dgx_spark_mem(ram_gib, parse_nvidia_smi(out))
+
+    amd_gpus: list[AmdGpu] = []
+    if shutil.which("rocminfo"):
+        amd_gpus = parse_rocminfo(_run_text(["rocminfo"]))
+
+    has_vulkan = os_name == "Linux" and (shutil.which("vulkaninfo") is not None or os.path.isdir("/dev/dri"))
+
+    return HardwareProfile(
+        os_name=os_name,
+        arch=arch,
+        ram_gib=ram_gib,
+        free_disk_gib=free_disk_gib,
+        nvidia_gpus=nvidia_gpus,
+        amd_gpus=amd_gpus,
+        apple_silicon=apple_info,
+        has_vulkan=has_vulkan,
+    )
+
+
+def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tuple[list[Recommendation], list[Phase2Notice]]:
+    """Return ranked Phase 1 engine recommendations plus applicable Phase 2 notices."""
+    del catalog  # Reserved for dynamic catalog weighting extensions.
+    cls = hw.hardware_class
+    recs: list[Recommendation] = []
+    p2: list[Phase2Notice] = []
+
+    if cls == "strix_halo":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="faf",
+                quant="speedy_ht4",
+                drafter_default="mtp-d2",
+                reason="Strix Halo gfx1151 UMA detected: upstream faf 2.1.0+ ships native packages/containers with vision.faf and ~75-81 tok/s.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="crucible",
+                quant="c4",
+                drafter_default="c4-mtp-d5-s125",
+                reason="Crucible unlocks 83-89 tok/s on Strix Halo with BF16 vision, s125 depth-5 MTP, and per-request --ablate support.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=3,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
+            )
+        )
+    elif cls == "dgx_spark":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="basalt",
+                quant="3.16bpw",
+                drafter_default="nextn-5",
+                reason="DGX Spark (sm_121, 128 GB UMA): single-file Basalt v8 3.16bpw pack with 5-draft MTP, Pixtral vision, and per-request --ablate.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="tensorfold",
+                quant="3.16bpw",
+                drafter_default="s125",
+                reason="Direct EXL3 3.16bpw checkpoint with s125 MTP or 8-bit DFlash2 and paired 2.22 MiB PEFT LoRA.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=3,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable CUDA GGUF fallback with automatic GGML_CUDA_MMQ_PREC=q8 precision fix.",
+            )
+        )
+        p2.append(
+            Phase2Notice(
+                engine="hyperflare",
+                title="Hyperflare (flare / b12x + Helios)",
+                reason="Phase 2: unlocks CuTe-DSL W4A16 MoE kernels and dual-Spark RoCE TP=2 once IP-585 upstream PRs merge.",
+            )
+        )
+    elif cls == "blackwell_dgpu":
+        quant = "2.18bpw" if hw.max_nvidia_vram_gib < 20.0 else "3.16bpw"
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="basalt",
+                quant=quant,
+                drafter_default="nextn-5",
+                reason=(
+                    f"Blackwell dGPU ({hw.max_nvidia_vram_gib:.1f} GiB VRAM): Basalt v8 achieves 107.0 tok/s (2.18bpw) / 78.1 tok/s (3.16bpw) "
+                    "on a 16 GB RTX 5070 Ti with Pixtral vision and per-request --ablate."
+                ),
+            )
+        )
+        if hw.ram_gib >= 36.0:
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="tensorfold",
+                    quant="2.18bpw",
+                    drafter_default="s125",
+                    reason="TensorFold CUDA with TF_NEMOCHONK_VRAM_CAP_GIB UVA spill + PEFT LoRA.",
+                )
+            )
+        recs.append(
+            Recommendation(
+                rank=len(recs) + 1,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable GGUF fallback with GGML_CUDA_MMQ_PREC=q8 and automatic --n-cpu-moe offload.",
+            )
+        )
+        if len(hw.nvidia_gpus) > 1:
+            p2.append(
+                Phase2Notice(
+                    engine="hyperflare",
+                    title="Hyperflare (flare / b12x TP=2)",
+                    reason="Phase 2: multi-GPU consumer Blackwell TP=2 lands after IP-585 upstream merge.",
+                )
+            )
+    elif cls == "nvidia_workstation":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="tensorfold",
+                quant="3.16bpw",
+                drafter_default="dflash2-exl3-8bpw",
+                reason="48-96 GiB NVIDIA workstation: TensorFold CUDA holds all 14,848 experts in VRAM at 176-260+ tok/s with s125/DFlash2 and PEFT LoRA.",
+            )
+        )
+        if any(g.sm_num >= 120 for g in hw.nvidia_gpus):
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="basalt",
+                    quant="3.16bpw",
+                    drafter_default="nextn-5",
+                    reason="Single-file Basalt v8 pack with native Pixtral vision and zero-duplication per-request --ablate.",
+                )
+            )
+            p2.append(
+                Phase2Notice(
+                    engine="hyperflare",
+                    title="Hyperflare (flare / b12x + Helios)",
+                    reason="Phase 2: CuTe-DSL native Blackwell path lands after IP-585 upstream PRs merge.",
+                )
+            )
+        recs.append(
+            Recommendation(
+                rank=len(recs) + 1,
+                engine="strata",
+                quant="2.18bpw",
+                drafter_default="s125",
+                reason="Strata EXL3 v2 with routing-prior LRU VRAM pool and GPU Pixtral vision.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=len(recs) + 1,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable GGUF fallback with BF16 vision projector.",
+            )
+        )
+    elif cls == "nvidia_dgpu":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="strata",
+                quant="2.18bpw",
+                drafter_default="s125",
+                reason=(
+                    f"Discrete NVIDIA GPU ({hw.max_nvidia_vram_gib:.1f} GiB VRAM): Strata EXL3 v2 keeps compressed trunk in 2.70 GiB, "
+                    "hitting 89.3 tok/s, 256K ctx, GPU Pixtral vision, and rank-3 PEFT LoRA on an RTX 3090."
+                ),
+            )
+        )
+        if hw.ram_gib >= 30.0:
+            recs.append(
+                Recommendation(
+                    rank=2,
+                    engine="tensorfold",
+                    quant="2.18bpw",
+                    drafter_default="s125",
+                    reason="TensorFold CUDA with hot-first VRAM placement + UVA host RAM spillover.",
+                )
+            )
+        recs.append(
+            Recommendation(
+                rank=len(recs) + 1,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable GGUF fallback with automatic --n-cpu-moe offload.",
+            )
+        )
+    elif cls == "amd_radeon_dgpu":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="strata",
+                quant="2.18bpw",
+                drafter_default="s125",
+                reason="Discrete AMD Radeon dGPU: Strata HIP/ROCm path for multi-tier VRAM + host RAM MoE pooling.",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
+            )
+        )
+    elif cls == "apple_silicon":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Apple Silicon Metal fallback via llama.cpp (64 GB+ unified memory recommended for full GPU offload).",
+            )
+        )
+        p2.append(
+            Phase2Notice(
+                engine="apple_silicon_metal",
+                title="Apple Silicon Metal (TensorFold Metal)",
+                reason="Phase 2: dedicated Apple Silicon mixed-width NemoChonk engine support follows Phase 1 Linux/CUDA/ROCm targets.",
+            )
+        )
+    else:
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Universal llama.cpp Vulkan / CPU fallback with BF16 Pixtral projector.",
+            )
+        )
+
+    return recs, p2
