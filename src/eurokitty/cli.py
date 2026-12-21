@@ -332,7 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ban = sub.add_parser("banner", help="Print the euroKitty terminal banner")
-    p_ban.add_argument("--style", choices=("auto", "ascii", "ansi"), default="auto")
+    p_ban.add_argument("--style", choices=("auto", "ansi", "ascii", "poster"), default="auto")
     p_ban.set_defaults(func=cmd_banner)
 
     p_det = sub.add_parser("detect", help="Detect hardware and recommend Phase 1 engines")
