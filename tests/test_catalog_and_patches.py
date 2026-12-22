@@ -22,7 +22,7 @@ def test_catalog_phases_match_plan() -> None:
     hf = cat["engines"]["hyperflare"]
     assert hf["pinned_commit"] == "aaa88ef12e29ae647b12abc056d957a410ab1142"
     assert hf["flashinfer_commit"] == "89f68c22b6bbf1ef986ac054f59608c49f16ede2"
-    assert hf["recipes_commit"] == "9c9d48606eda60b89e3028c3be4ac2c8b91a5818"
+    assert hf["recipes_commit"] == "b9f382b63ddace4353ee097d66b93cdefa0cb4eb"
     assert len(hf["upstream_prs"]) == 3
     assert hf["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
 

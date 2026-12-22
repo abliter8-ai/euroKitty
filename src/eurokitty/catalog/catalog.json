@@ -172,7 +172,7 @@
       "flashinfer_repo_url": "https://github.com/abliter8-ai/flashinfer.git",
       "flashinfer_commit": "89f68c22b6bbf1ef986ac054f59608c49f16ede2",
       "recipes_repo_url": "https://github.com/abliter8-ai/hyperflare-recipes.git",
-      "recipes_commit": "9c9d48606eda60b89e3028c3be4ac2c8b91a5818",
+      "recipes_commit": "b9f382b63ddace4353ee097d66b93cdefa0cb4eb",
       "upstream_prs": [
         "https://github.com/NVIDIA/hyperflare-inference/pull/1302",
         "https://github.com/local-inference-lab/flashinfer/pull/644",
