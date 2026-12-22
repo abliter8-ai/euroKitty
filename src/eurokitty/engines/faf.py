@@ -122,10 +122,6 @@ def build_faf_plan(
         "--total-capacity",
         total_capacity,
     ]
-    if vision:
-        args.extend(["--vision", str(models_dir / "vision.faf")])
-    if ablate:
-        args.append("--uncensor")
 
     warnings: list[str] = []
     if not hw.is_strix_halo:

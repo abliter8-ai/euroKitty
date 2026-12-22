@@ -292,9 +292,9 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     else ""
                 ),
                 reason=(
-                    "Max solo Strix Halo performance: faf 2.1.0+ fits 64 GB UMA cleanly via low-memory=adapt + NVMe prompt cache (~75-81 tok/s, vision.faf)."
+                    "Max solo Strix Halo performance: faf 2.1.1+ fits 64 GB UMA cleanly via low-memory=adapt + NVMe prompt cache (~75-81 tok/s, vision.faf)."
                     if is_64g
-                    else "Max solo Strix Halo performance: upstream faf 2.1.0+ ships native packages/containers with vision.faf and ~75-81 tok/s."
+                    else "Max solo Strix Halo performance: upstream faf 2.1.1+ ships native packages/containers with vision.faf and ~75-81 tok/s."
                 ),
             )
         )

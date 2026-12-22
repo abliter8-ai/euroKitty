@@ -117,7 +117,9 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
     elif engine == "faf":
         conf = next(iter(res["config_files"].values()))
         assert "vision = on" in conf
-        assert "--uncensor" in flat
+        assert "uncensor = on" in conf
+        assert "--vision" not in flat
+        assert "--uncensor" not in flat
         assert any("tekken.json" in s for s in res["download_steps"])
     elif engine == "crucible":
         assert "--vision" in flat
@@ -697,3 +699,23 @@ def test_pack_exl3_makes_lora_optional(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(sys, "argv", ["pack_exl3.py", "--model", str(tmp_path), "--out", str(tmp_path)])
     with pytest.raises(FileNotFoundError):
         mod.main()
+
+
+def test_faf_config_only_vision_and_ablate(tmp_path: Path) -> None:
+    cat = load_catalog()
+    hw = _hw_for_engine("faf")
+
+    plan_on = ENGINE_BUILDERS["faf"](hw=hw, catalog=cat, prefix=tmp_path / "on", ablate=True, vision=True)
+    conf_on = next(iter(plan_on.serve.config_files.values()))
+    assert "vision = on\n" in conf_on
+    assert "uncensor = on\n" in conf_on
+    assert "--vision" not in plan_on.serve.args
+    assert "--uncensor" not in plan_on.serve.args
+
+    plan_off = ENGINE_BUILDERS["faf"](hw=hw, catalog=cat, prefix=tmp_path / "off", ablate=False, vision=False)
+    conf_off = next(iter(plan_off.serve.config_files.values()))
+    assert "vision = off\n" in conf_off
+    assert "uncensor = on" not in conf_off
+    assert "--vision" not in plan_off.serve.args
+    assert "--uncensor" not in plan_off.serve.args
+
