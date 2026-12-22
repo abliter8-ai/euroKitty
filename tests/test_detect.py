@@ -68,10 +68,12 @@ def test_strix_halo_recommendations() -> None:
     )
     assert hw.hardware_class == "strix_halo"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "llamacpp"]
+    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "radiance", "llamacpp"]
     assert recs[0].quant == "speedy_ht4"
     assert recs[2].quant == "3.16bpw"
     assert "11-34 GiB" in recs[2].reason
+    assert recs[3].quant == "iq8r"
+    assert recs[3].drafter_default == "s125"
     assert p2 == []
 
 
@@ -85,7 +87,7 @@ def test_strix_halo_64gb_prefers_faf_and_crucible() -> None:
     )
     assert hw.hardware_class == "strix_halo"
     recs, p2 = recommend(hw)
-    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "llamacpp"]
+    assert [r.engine for r in recs] == ["faf", "crucible", "gufo", "radiance", "llamacpp"]
     assert recs[0].quant == "speedy_ht4"
     assert "low-memory=adapt" in recs[0].notes
     assert recs[1].engine == "crucible"
@@ -94,6 +96,8 @@ def test_strix_halo_64gb_prefers_faf_and_crucible() -> None:
     assert recs[2].engine == "gufo"
     assert recs[2].quant == "3.16bpw"
     assert recs[2].drafter_default == "s125"
+    assert recs[3].quant == "iq8r"
+    assert "55.71 GiB" in recs[3].notes
     assert p2 == []
 
 

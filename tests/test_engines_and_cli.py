@@ -28,7 +28,7 @@ from eurokitty.weights import (
 
 
 def _hw_for_engine(engine: str) -> HardwareProfile:
-    if engine in ("faf", "crucible"):
+    if engine in ("faf", "crucible", "radiance"):
         return HardwareProfile(
             os_name="Linux",
             arch="x86_64",
@@ -123,6 +123,13 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "--vision" in flat
         assert "--draft-overlay" in flat
         assert "--ablate-mode request" in flat
+    elif engine == "radiance":
+        assert "stilldeadcode/radiance:2.12.0" in res["engine_steps"][0]
+        assert "--config /config/radiance.yaml" in flat
+        cfg_txt = next(iter(res["config_files"].values()))
+        assert "nemochonk-nano-iq8r-s125-abliter8.rad" in cfg_txt
+        assert "max-model-len: 131072" in cfg_txt
+        assert "nemochonk-nano-iq8r-s125-abliter8.rad" in res["download_steps"][0]
     elif engine == "gufo":
         assert "gufo extension install" in res["engine_steps"][0]
         assert "gufo model install nemochonk-exl3-3.16bpw" in res["engine_steps"][1]
@@ -502,6 +509,55 @@ def test_strix_halo_64gb_faf_and_crucible_configs(tmp_path: Path) -> None:
     cruc_plan = ENGINE_BUILDERS["crucible"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=False, vision=False)
     assert "--no-vision" in cruc_plan.serve.args
     assert "--vision" not in cruc_plan.serve.args
+
+
+def test_radiance_tiers_vision_and_ablation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cat = load_catalog()
+    rad_repo = cat["huggingface_repos"]["radiance"]
+    hw_64 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        amd_gpus=[AmdGpu(name="Radeon 8060S", arch="gfx1151", vram_mib=32768, is_apu=True)],
+    )
+    monkeypatch.setattr("eurokitty.engines.radiance.shutil.which", lambda name: "/usr/bin/podman" if name == "podman" else None)
+    plan_aligned = ENGINE_BUILDERS["radiance"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=False, vision=False)
+    assert plan_aligned.quant == "iq8r"
+    assert plan_aligned.serve.binary == "podman"
+    assert "--security-opt=label=disable" in plan_aligned.serve.args
+    assert "keep-groups" in plan_aligned.serve.args
+    assert plan_aligned.serve.served_model_id == "nemochonk-nano-iq8r"
+    assert plan_aligned.downloads[0].file_sha256 == {
+        rad_repo["aligned_file"]: rad_repo["aligned_sha256"],
+        "SHA256SUMS": rad_repo["sha256sums_sha256"],
+    }
+    cfg_aligned = next(iter(plan_aligned.serve.config_files.values()))
+    assert "max-model-len: 16384" in cfg_aligned
+    assert "max-num-seqs: 2" in cfg_aligned
+    assert "vision-tower-placement: ram" in cfg_aligned
+    assert any("vision-tower-placement: ram" in w for w in plan_aligned.warnings)
+
+    hw_128 = _hw_for_engine("radiance")
+    monkeypatch.setattr("eurokitty.engines.radiance.shutil.which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    plan_ablit = ENGINE_BUILDERS["radiance"](hw=hw_128, catalog=cat, prefix=tmp_path, ablate=True, vision=True)
+    assert plan_ablit.serve.binary == "docker"
+    assert "--security-opt=label=disable" not in plan_ablit.serve.args
+    assert "video" in plan_ablit.serve.args and "render" in plan_ablit.serve.args
+    assert plan_ablit.serve.served_model_id == "nemochonk-nano-iq8r-abliter8"
+    assert plan_ablit.downloads[0].file_sha256 == {
+        rad_repo["abliter8_file"]: rad_repo["abliter8_sha256"],
+        "SHA256SUMS": rad_repo["sha256sums_sha256"],
+    }
+    cfg_ablit = next(iter(plan_ablit.serve.config_files.values()))
+    assert "max-model-len: 131072" in cfg_ablit
+    assert "vision-tower-placement" not in cfg_ablit
+    assert any("abliter8-r3" in w for w in plan_ablit.warnings)
+
+    with pytest.raises(ValueError, match="Unsupported radiance quant"):
+        ENGINE_BUILDERS["radiance"](hw=hw_128, catalog=cat, prefix=tmp_path, quant="iq3r")
+    with pytest.raises(ValueError, match="Unsupported radiance drafter"):
+        ENGINE_BUILDERS["radiance"](hw=hw_128, catalog=cat, prefix=tmp_path, drafter="dflash2")
 
 
 def _normalise_plan_paths(obj, root: Path):

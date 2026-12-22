@@ -63,6 +63,29 @@ def test_resolve_endpoint_from_manifest_and_overrides(tmp_path: Path) -> None:
     ep_hf = resolve_endpoint(hf_dir)
     assert ep_hf.context_window == 1048576
 
+    rad_dir = tmp_path / "rad"
+    rad_dir.mkdir()
+    (rad_dir / "install-manifest.json").write_text(
+        json.dumps(
+            {
+                "engine": "radiance",
+                "quant": "iq8r",
+                "serve": {
+                    "health_url": "http://127.0.0.1:8080/v1/models",
+                    "served_model_id": "nemochonk-nano-iq8r",
+                    "vision_enabled": False,
+                    "args": ["run", "--config", "/config/radiance.yaml"],
+                    "config_files": {"radiance.yaml": "models:\n  nemochonk-nano-iq8r:\n    max-model-len: 16384\n"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ep_rad = resolve_endpoint(rad_dir)
+    assert ep_rad.context_window == 16384
+    assert ep_rad.vision_enabled is False
+    assert ep_rad.ablit_model_id is None
+
 
 def test_omp_merge_and_idempotent_write(tmp_path: Path) -> None:
     ep = EndpointInfo(

@@ -11,8 +11,12 @@ def test_catalog_phases_match_plan() -> None:
     cat = load_catalog()
     p1 = set(phase1_engines(cat))
     p2 = set(phase2_engines(cat))
-    assert p1 == {"faf", "crucible", "gufo", "basalt", "hyperflare", "strata", "tensorfold", "llamacpp"}
+    assert p1 == {"faf", "crucible", "gufo", "radiance", "basalt", "hyperflare", "strata", "tensorfold", "llamacpp"}
     assert p2 == {"apple_silicon_metal"}
+    rad = cat["engines"]["radiance"]
+    assert rad["license"] == "Apache-2.0"
+    assert rad["oci_image"] == "docker.io/stilldeadcode/radiance:2.12.0"
+    assert rad["supported_quants"] == ["iq8r"]
     assert cat["engines"]["gufo"]["pinned_commit"] == "9b919a8c6f77aa2c37d90e95a7e9d35fb31ef241"
     assert cat["engines"]["gufo"]["release_tag"] == "v0.1.2"
     hf = cat["engines"]["hyperflare"]
@@ -73,3 +77,7 @@ def test_all_hf_revisions_are_pinned_commit_shas_and_hashes_present() -> None:
     gguf = repos["gguf"]
     for field in ("gguf_sha256", "mmproj_sha256", "lora_sha256", "sha256sums_sha256"):
         assert re.fullmatch(r"[0-9a-f]{64}", gguf[field])
+
+    rad = repos["radiance"]
+    for field in ("aligned_sha256", "abliter8_sha256", "sha256sums_sha256", "lora_sha256"):
+        assert re.fullmatch(r"[0-9a-f]{64}", rad[field])

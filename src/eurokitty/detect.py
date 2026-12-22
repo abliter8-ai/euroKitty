@@ -332,6 +332,24 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
         recs.append(
             Recommendation(
                 rank=4,
+                engine="radiance",
+                quant="iq8r",
+                drafter_default="s125",
+                notes=(
+                    "55.13 GiB .rad OCI container (55.71 GiB VRAM resident) leaves ~8 GiB headroom on 64 GB UMA; defaults to 16K context (set kv-cache-dtype: fp8 in radiance.yaml to extend)."
+                    if is_64g
+                    else ""
+                ),
+                reason=(
+                    "Single-file .rad OCI container (stilldeadcode/radiance:2.12.0, Apache-2.0): native lossless MXFP4 routed experts, IQ8R trunk, BF16 Pixtral vision, and s125 MTP at 59.0-69.6 tok/s on Strix Halo (tight 55.7 GiB VRAM footprint on 64 GB)."
+                    if is_64g
+                    else "Single-file .rad OCI container (stilldeadcode/radiance:2.12.0, Apache-2.0): native lossless MXFP4 routed experts, IQ8R trunk, BF16 Pixtral vision, and s125 MTP (45-48% accept, 59.0-69.6 tok/s on Strix Halo)."
+                ),
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=5,
                 engine="llamacpp",
                 quant="mix-d200",
                 reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",

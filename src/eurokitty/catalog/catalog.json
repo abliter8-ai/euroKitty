@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21",
+  "updated_at": "2026-12-22",
   "bundled_patches": {
     "patches/tensorfold/tensorfold_nemochonk_exl3.patch": {
       "sha256": "a66bacb4c0b13f318b7d7abc1eac4db51c2637b7a044eef8a9495b96aa763c53",
@@ -85,6 +85,24 @@
       "supports_ablation": true,
       "ablation_mode": "peft-lora",
       "summary": "AMD Ryzen AI & Strix Halo (32-128 GB UMA, gfx1151/gfx1150) Gufo nemochonk_exl3 extension: 100% RAM-resident EXL3 (26.5-49.2 GiB on Strix Halo, 28.3 GiB 64 MiB GTT slab Strix Point gfx1150 PoC), built-in 6 bpw Pixtral vision, s125 MTP, and 2.3 MB --lora abliteration"
+    },
+    "radiance": {
+      "phase": 1,
+      "status": "active",
+      "license": "Apache-2.0",
+      "repo_url": "https://codeberg.org/StillDeadcode/radiance",
+      "release_tag": "2.12.0",
+      "oci_image": "docker.io/stilldeadcode/radiance:2.12.0",
+      "oci_digest": "sha256:492916619739d14bfa5fb972c5e6a87f0d8e0637e65044f7b3daf2873d4460e8",
+      "binary_default": "podman",
+      "supported_quants": ["iq8r"],
+      "default_quant": "iq8r",
+      "supported_drafters": ["s125"],
+      "default_drafter": "s125",
+      "supports_vision": true,
+      "supports_ablation": true,
+      "ablation_mode": "premerged-rad",
+      "summary": "AMD Strix Halo gfx1151 & RDNA4/ROCm single-file .rad OCI container (55.13 GiB) with native lossless MXFP4 experts, IQ8R trunk, s125 MTP (59.0-69.6 tok/s), BF16 Pixtral vision, and pre-merged abliteration"
     },
     "basalt": {
       "phase": 1,
@@ -214,6 +232,17 @@
       "revision": "f123d7b5c3476edfff1f8f3884a1429377d0592c",
       "draft_s125_sha256": "bf401d55587c730d04a89aadeac1d36f96f7ec5501fdc7395885f8bb63069132",
       "sha256sums_sha256": "b81e3721010305bc76cc290d16b1d87c4eda876d3109b21c9b00441af68d4920",
+      "license": "mistral-5-ecosystem-open-weight-license"
+    },
+    "radiance": {
+      "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-Radiance-IQ8R",
+      "revision": "02264f9d28dea80104f0784bb0e8186900356209",
+      "aligned_file": "nemochonk-nano-iq8r-s125.rad",
+      "aligned_sha256": "040a69b45eb0afd3a822be6af450803befeb69795d17a6da9fceea3995d9a0a1",
+      "abliter8_file": "nemochonk-nano-iq8r-s125-abliter8.rad",
+      "abliter8_sha256": "77403c1774c7ec1f9d934024766fb92dde1d951cb3c059ef538060f615b2b568",
+      "sha256sums_sha256": "edddfd565c356296141801d9b9e42fb0e74b457fe3709fd366ad1254dbbe2fc0",
+      "lora_sha256": "e3ea1f0f0c7a935056fdac4839c6b5e9cd98324470120b2ff01342784ca9bfc1",
       "license": "mistral-5-ecosystem-open-weight-license"
     },
     "basalt": {
