@@ -17,8 +17,8 @@ def test_catalog_phases_match_plan() -> None:
     assert rad["license"] == "Apache-2.0"
     assert rad["oci_image"] == "docker.io/stilldeadcode/radiance:2.12.0"
     assert rad["supported_quants"] == ["iq8r"]
-    assert cat["engines"]["gufo"]["pinned_commit"] == "9b919a8c6f77aa2c37d90e95a7e9d35fb31ef241"
-    assert cat["engines"]["gufo"]["release_tag"] == "v0.1.2"
+    assert cat["engines"]["gufo"]["pinned_commit"] == "724250abc7134827b9bacc7c163972b1b2cb4b88"
+    assert cat["engines"]["gufo"]["release_tag"] == "v0.1.3"
     hf = cat["engines"]["hyperflare"]
     assert hf["pinned_commit"] == "aaa88ef12e29ae647b12abc056d957a410ab1142"
     assert hf["flashinfer_commit"] == "89f68c22b6bbf1ef986ac054f59608c49f16ede2"
