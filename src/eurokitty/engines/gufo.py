@@ -61,15 +61,15 @@ def build_gufo_plan(
         f"echo 'gufo >= {eng['min_gufo_version']} is required "
         f"(or use {eng['oci_image']}).' >&2; exit 1; "
         "fi; "
-        f"gufo extension install {eng['repo_url']} --yes"
+        f"gufo extension install {eng['registry_ref']}"
     )
     engine_cmds = (
         BuildCommand(
             cwd=str(prefix),
             cmd=("bash", "-c", install_ext_script),
             description=(
-                f"Install abliter8-ai/euroKitty-Gufo-extension {eng['release_tag']} "
-                f"(gufo >= {eng['min_gufo_version']})"
+                f"Install reviewed {eng['registry_ref']} from the Gufo extension registry "
+                f"(commit {eng['pinned_commit'][:9]}, gufo >= {eng['min_gufo_version']})"
             ),
         ),
         BuildCommand(
@@ -79,14 +79,16 @@ def build_gufo_plan(
         ),
     )
 
-    serve_args: list[str] = ["serve", "llm", model_id]
+    serve_args: list[str] = ["serve", "llm", "--model", model_id]
     if chosen_drafter == "s125":
         serve_args.extend(["--speculative", "mtp"])
     elif chosen_drafter == "quant":
         serve_args.extend(["--speculative", "mtp", "--mtp-overlay", "quant"])
 
     if hw.ram_gib < 56.0:
-        serve_args.extend(["--context", "8192", "--sessions", "1", "--dense-prefill-cache", "off"])
+        serve_args.extend(
+            ["--context", "8192", "--sessions", "1", "--cache-ram-bytes", "off", "--dense-prefill-cache", "off"]
+        )
     else:
         serve_args.extend(["--context", "32768"])
 

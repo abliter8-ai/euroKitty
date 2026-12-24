@@ -133,9 +133,10 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "max-model-len: 131072" in cfg_txt
         assert "nemochonk-nano-iq8r-s125-abliter8.rad" in res["download_steps"][0]
     elif engine == "gufo":
-        assert "gufo extension install" in res["engine_steps"][0]
+        assert "gufo extension install nemochonk_exl3@0.1.3" in res["engine_steps"][0]
+        assert "github.com" not in res["engine_steps"][0]
         assert "gufo model install nemochonk-exl3-3.16bpw" in res["engine_steps"][1]
-        assert "nemochonk-exl3-3.16bpw" in flat
+        assert "serve llm --model nemochonk-exl3-3.16bpw" in flat
         assert "--speculative mtp" in flat
         assert "--context 32768" in flat
         assert "--lora" in flat
@@ -143,11 +144,14 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
     elif engine == "hyperflare":
         assert "cargo build --release --manifest-path" in res["engine_steps"][0]
         assert "setup_preparation.py link --flashinfer" in res["engine_steps"][0]
-        assert "convert_sidecar_to_flare_v2" in res["post_steps"][0]
-        assert "--no-gpu-kv-codec" in res["post_steps"][1]
-        assert "--gdp-quantization mxfp8" in res["post_steps"][1]
-        assert "--draft-vocab-size 65536" in res["post_steps"][1]
-        assert "--steering-sidecar" in res["post_steps"][1]
+        assert len(res["post_steps"]) == 1
+        assert not any("convert_sidecar_to_flare_v2" in s for s in res["post_steps"])
+        assert not any("OpenUncensored" in s for s in res["download_steps"])
+        assert "--no-gpu-kv-codec" in res["post_steps"][0]
+        assert "--gdp-quantization mxfp8" in res["post_steps"][0]
+        assert "--draft-vocab-size 65536" in res["post_steps"][0]
+        assert "--steering-sidecar" in res["post_steps"][0]
+        assert "exl3-3.16bpw/steering/nemochonk-steering-v2.safetensors" in res["post_steps"][0]
         assert "run eurokitty/nemochonk-exl3-3.16bpw" in flat
         assert "--core-parameter steering_scale=1.0" in flat
     elif engine == "llamacpp":
@@ -229,9 +233,10 @@ def test_gufo_memory_tiers_and_ablation(tmp_path: Path) -> None:
     assert plan_32.quant == "2.18bpw"
     assert plan_32.downloads == ()
     assert plan_32.serve.health_url.endswith("/v1/models")
-    assert plan_32.serve.args[:11] == (
+    assert plan_32.serve.args[:14] == (
         "serve",
         "llm",
+        "--model",
         "nemochonk-exl3-2.18bpw",
         "--speculative",
         "mtp",
@@ -239,6 +244,8 @@ def test_gufo_memory_tiers_and_ablation(tmp_path: Path) -> None:
         "8192",
         "--sessions",
         "1",
+        "--cache-ram-bytes",
+        "off",
         "--dense-prefill-cache",
         "off",
     )
@@ -247,6 +254,13 @@ def test_gufo_memory_tiers_and_ablation(tmp_path: Path) -> None:
     hw_64 = _hw_for_engine("gufo")
     plan_64 = ENGINE_BUILDERS["gufo"](hw=hw_64, catalog=cat, prefix=tmp_path, ablate=True, vision=True)
     assert plan_64.quant == "3.16bpw"
+    gufo = cat["engines"]["gufo"]
+    install_cmd = plan_64.engine_install_cmds[0].cmd[-1]
+    assert install_cmd.endswith(f"gufo extension install {gufo['registry_ref']}")
+    assert gufo["registry_ref"] == f"nemochonk_exl3@{gufo['release_tag'].removeprefix('v')}"
+    assert gufo["pinned_commit"][:9] in plan_64.engine_install_cmds[0].description
+    assert "--context" in plan_64.serve.args
+    assert "--cache-ram-bytes" not in plan_64.serve.args
     assert len(plan_64.downloads) == 1
     assert plan_64.downloads[0].repo_id == cat["huggingface_repos"]["peft_lora_3.16bpw"]["repo_id"]
     assert plan_64.downloads[0].file_sha256 == {
@@ -298,7 +312,15 @@ def test_hyperflare_tiers_tp2_and_steering_v2_converter(tmp_path: Path) -> None:
         hw=hw_dual_16, catalog=cat, prefix=tmp_path, ablate=True, vision=True
     )
     assert plan_tp2.quant == "2.18bpw"
-    exp_tp2 = plan_tp2.post_download_cmds[1].cmd
+    assert len(plan_tp2.downloads) == 1
+    hf = cat["engines"]["hyperflare"]
+    assert plan_tp2.downloads[0].repo_id == cat["huggingface_repos"]["exl3_2.18bpw"]["repo_id"]
+    assert plan_tp2.downloads[0].file_sha256 == {hf["steering_v2_file"]: hf["steering_v2_sha256"]}
+    assert plan_32.downloads[0].file_sha256 is None
+    assert len(plan_tp2.post_download_cmds) == 1
+    exp_tp2 = plan_tp2.post_download_cmds[0].cmd
+    steer = exp_tp2[exp_tp2.index("--steering-sidecar") + 1]
+    assert steer == str(tmp_path / "models" / "exl3-2.18bpw" / hf["steering_v2_file"])
     assert "--gpus" in exp_tp2 and exp_tp2[exp_tp2.index("--gpus") + 1] == "0,1"
     assert "--draft-vocab-size" not in exp_tp2  # TP1-only optimization
     assert "--gpus" in plan_tp2.serve.args and "0,1" in plan_tp2.serve.args

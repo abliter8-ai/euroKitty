@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import struct
 
-REV = "bd1ac1c359235b27d8631ac1b2c049282e7d4267"
+REV = "88f1aef6a2413148949d96031e52e8c32797a280"
 BASE = "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw"
 ADAPTER = "cf424f86c1bb894b36d52171aa18c5447699f7bbbac1ce51c575965109512fda"
 OVERLAY = "mtp-s125-bf16-overlay.safetensors"

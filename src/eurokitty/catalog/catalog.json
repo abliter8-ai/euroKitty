@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-22",
+  "updated_at": "2026-12-24",
   "bundled_patches": {
     "patches/tensorfold/tensorfold_nemochonk_exl3.patch": {
       "sha256": "a66bacb4c0b13f318b7d7abc1eac4db51c2637b7a044eef8a9495b96aa763c53",
@@ -19,7 +19,7 @@
       "bytes": 77513
     },
     "patches/strata/pack_exl3.py": {
-      "sha256": "a2a1580ae4790b984e311b1136e13c8c5313820fb53591a12e2f38d441033dcf",
+      "sha256": "3257daa555c7d995f96030703408cff803866bfdceefe296633d5355724bc40d",
       "bytes": 9118
     },
     "patches/strata/public_expert_counts.tsv": {
@@ -73,6 +73,8 @@
       "repo_url": "https://github.com/abliter8-ai/euroKitty-Gufo-extension",
       "pinned_commit": "724250abc7134827b9bacc7c163972b1b2cb4b88",
       "release_tag": "v0.1.3",
+      "registry_ref": "nemochonk_exl3@0.1.3",
+      "registry_digest": "sha256:dfac0942903503fca5338ccadc62d89ef9dd0e686d789569fd12051fc360e868",
       "upstream_pr": "https://github.com/gufo-org/gufo-extension/pull/135",
       "min_gufo_version": "0.44.0",
       "oci_image": "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.44.0",
@@ -173,6 +175,8 @@
       "flashinfer_commit": "89f68c22b6bbf1ef986ac054f59608c49f16ede2",
       "recipes_repo_url": "https://github.com/abliter8-ai/hyperflare-recipes.git",
       "recipes_commit": "b9f382b63ddace4353ee097d66b93cdefa0cb4eb",
+      "steering_v2_file": "steering/nemochonk-steering-v2.safetensors",
+      "steering_v2_sha256": "3634cb98db18c44c15d7aa0b64484ef92a3c1c727d03881f45e753aaa9ead249",
       "upstream_prs": [
         "https://github.com/NVIDIA/hyperflare-inference/pull/1302",
         "https://github.com/local-inference-lab/flashinfer/pull/644",
@@ -266,17 +270,17 @@
     },
     "exl3_2.18bpw": {
       "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw",
-      "revision": "bd1ac1c359235b27d8631ac1b2c049282e7d4267",
+      "revision": "88f1aef6a2413148949d96031e52e8c32797a280",
       "license": "mistral-5-ecosystem-open-weight-license"
     },
     "exl3_3.02bpw": {
       "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw",
-      "revision": "badbe2eab845871eb7ff31482895352b0834b080",
+      "revision": "c7a6f7c216ebe678502993fff145619048f528fe",
       "license": "mistral-5-ecosystem-open-weight-license"
     },
     "exl3_3.16bpw": {
       "repo_id": "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw",
-      "revision": "1daa6a7687a94894723bdf18469c9c37b2840665",
+      "revision": "1f0b101c6df2b07853b446a8d82c9601415f8d0c",
       "license": "mistral-5-ecosystem-open-weight-license"
     },
     "peft_lora_2.18bpw": {

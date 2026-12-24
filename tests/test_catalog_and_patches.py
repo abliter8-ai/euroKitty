@@ -19,11 +19,15 @@ def test_catalog_phases_match_plan() -> None:
     assert rad["supported_quants"] == ["iq8r"]
     assert cat["engines"]["gufo"]["pinned_commit"] == "724250abc7134827b9bacc7c163972b1b2cb4b88"
     assert cat["engines"]["gufo"]["release_tag"] == "v0.1.3"
+    assert cat["engines"]["gufo"]["registry_ref"] == "nemochonk_exl3@0.1.3"
+    assert cat["engines"]["gufo"]["registry_digest"].startswith("sha256:")
     hf = cat["engines"]["hyperflare"]
     assert hf["pinned_commit"] == "aaa88ef12e29ae647b12abc056d957a410ab1142"
     assert hf["flashinfer_commit"] == "89f68c22b6bbf1ef986ac054f59608c49f16ede2"
     assert hf["recipes_commit"] == "b9f382b63ddace4353ee097d66b93cdefa0cb4eb"
     assert len(hf["upstream_prs"]) == 3
+    assert hf["steering_v2_file"] == "steering/nemochonk-steering-v2.safetensors"
+    assert hf["steering_v2_sha256"] == "3634cb98db18c44c15d7aa0b64484ef92a3c1c727d03881f45e753aaa9ead249"
     assert hf["supported_quants"] == ["3.16bpw", "3.02bpw", "2.18bpw"]
 
 
@@ -32,6 +36,7 @@ def test_all_exl3_tiers_have_paired_peft_loras() -> None:
     repos = cat["huggingface_repos"]
     for bpw in ("2.18bpw", "3.02bpw", "3.16bpw"):
         assert f"exl3_{bpw}" in repos
+        assert len(repos[f"exl3_{bpw}"]["revision"]) == 40
         lora = repos[f"peft_lora_{bpw}"]
         assert lora["repo_id"].endswith(f"{bpw}-Abliteration-LoRA")
         assert len(lora["adapter_sha256"]) == 64

@@ -63,11 +63,9 @@ def build_hyperflare_plan(
 
     tp_size = _choose_tp_size(hw, chosen_quant)
     exl3_repo = catalog["huggingface_repos"][f"exl3_{chosen_quant}"]
-    sidecar_repo = catalog["huggingface_repos"]["sidecar_ablit"]
 
     model_dir = prefix / "models" / f"exl3-{chosen_quant}"
-    ablit_dir = prefix / "models" / "abliteration"
-    steering_v2_path = ablit_dir / "nemochonk-steering-v2.safetensors"
+    steering_v2_path = model_dir / eng["steering_v2_file"]
 
     hf_root = prefix / "engines" / "hyperflare"
     core_dir = hf_root / "core"
@@ -84,20 +82,13 @@ def build_hyperflare_plan(
             revision=exl3_repo["revision"],
             local_dir=str(model_dir),
             verify_sha256sums=True,
-            description=f"GSQ-RCO EXL3 {chosen_quant} checkpoint + embedded Pixtral vision & s125 MTP",
+            file_sha256={eng["steering_v2_file"]: eng["steering_v2_sha256"]} if ablate else None,
+            description=(
+                f"GSQ-RCO EXL3 {chosen_quant} checkpoint + embedded Pixtral vision & s125 MTP"
+                + (" + pre-converted steering-v2 abliteration sidecar" if ablate else "")
+            ),
         )
     ]
-    if ablate:
-        downloads.append(
-            WeightDownload(
-                repo_id=sidecar_repo["repo_id"],
-                revision=sidecar_repo["revision"],
-                local_dir=str(ablit_dir),
-                allow_patterns=(sidecar_repo["filename"],),
-                file_sha256={sidecar_repo["filename"]: sidecar_repo["sha256"]},
-                description="Rank-3 OpenUncensored residual abliteration sidecar (1.03 MB)",
-            )
-        )
 
     core_commit = eng["pinned_commit"]
     fi_commit = eng["flashinfer_commit"]
@@ -135,22 +126,6 @@ def build_hyperflare_plan(
     )
 
     post_cmds: list[BuildCommand] = []
-    if ablate:
-        src_sidecar = ablit_dir / sidecar_repo["filename"]
-        post_cmds.append(
-            BuildCommand(
-                cwd=str(prefix),
-                cmd=(
-                    "python3",
-                    "-c",
-                    (
-                        "from pathlib import Path; from eurokitty.weights import convert_sidecar_to_flare_v2; "
-                        f"convert_sidecar_to_flare_v2(Path({str(src_sidecar)!r}), Path({str(steering_v2_path)!r}))"
-                    ),
-                ),
-                description="Convert rank-3 abliteration sidecar to flare-runtime-steering-v2",
-            )
-        )
 
     export_cmd: list[str] = [
         str(ignition_bin),
