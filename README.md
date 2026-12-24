@@ -12,6 +12,8 @@
 
 <br/>
 
+![PyPI](https://img.shields.io/pypi/v/euroKitty?include_prereleases&style=for-the-badge&color=FF093A&labelColor=0D0D0D&label=PyPI)
+![Python](https://img.shields.io/badge/Python-3.10+-FF093A?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/Licence-MITNC--1.0-FF093A?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Phase_1-ready-FF093A?style=for-the-badge&labelColor=0D0D0D)
 ![Model](https://img.shields.io/badge/NemoChonk_Nano-95B--A7B-FF093A?style=for-the-badge&labelColor=0D0D0D)
@@ -46,8 +48,13 @@ Running [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mist
 3. **`eurokitty serve`** — launches the server with hardware-matched flags (`--vision dynamic`, `--vision-mode gpu`, `--ablate-mode request`, `GGML_CUDA_MMQ_PREC=q8`, `NCX_EXL3_COUNTS`, etc.).
 4. **`eurokitty doctor`** — validates local files/checksums and optionally sends a live text + synthetic PNG vision smoke probe against the server.
 
+Two more commands support those four. **`eurokitty catalog`** prints the catalogue that every install is pinned to: engines, weight revisions, bundled patch digests and the Phase 2 roadmap (`--json` for scripts). **`eurokitty connect`** wires a client to the running endpoint (below).
+
 <a name="quickstart"></a>
-## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="Quickstart" height="58">
+<a name="how-to-start"></a>
+## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="How to start" height="58">
+
+Requires **Python 3.10 or later**. Releases are alphas for now, so an install from PyPI needs the pre-release flag.
 
 ```bash
 # Install from PyPI (alpha) or GitHub main
@@ -60,6 +67,8 @@ eurokitty install --yes --ablate
 eurokitty serve
 eurokitty doctor --live-url http://127.0.0.1:8080
 ```
+
+`eurokitty install` writes `bin/serve.sh` and `install-manifest.json` under the prefix (default `~/.local/share/eurokitty`), and a user `systemd` unit when you pass `--systemd`. Add `--dry-run` to see the plan before anything is downloaded. `--engine`, `--quant` and `--port` override what `detect` chose.
 
 ### Optional: Connect `omp` (`omp.sh`) or Open WebUI
 
@@ -148,22 +157,35 @@ eurokitty connect openwebui --owui-url http://127.0.0.1:3000 --owui-token "$OWUI
 ### Portable Fallback (`llama.cpp`) &amp; Phase 2 Roadmap (`kittyCart` &amp; Apple Silicon)
 
 - **`llama.cpp` (`mix-d200` GGUF):** Cross-platform CUDA, Vulkan, CPU, ARM64, and macOS fallback (`48.1 GiB` native `MXFP4` experts + GSQ-RCO trunk, `0.0188` KLD / `94.8%` top-1, companion `mmproj-BF16.gguf`, `4.62 MB` per-request rank-3 GGUF LoRA, Blackwell `q8` MMQ precision fix, and `14.5 tok/s` on `30 GiB` ARM64 laptops via `O_DIRECT` expert cache).
-- **Phase 2 Roadmap (`kittyCart` &amp; Apple Silicon):** **`kittyCart`** (work in progress, Phase 2) adds adaptable engram / domain-memory cartridges that attach persistent task knowledge and agent context to `euroKitty` endpoints; dedicated Apple Silicon Metal EXL3 stays Phase 2 (portable `llama.cpp` `mix-d200` and community `mlx-community` `oQ4e-mtp` are the recommended Mac paths today).
+- **Phase 2 Roadmap (`kittyCart` &amp; Apple Silicon):** **`kittyCart`** (in development, not released) adds snap-in knowledge and behaviour cartridges to a `euroKitty` endpoint: curated reference records and subsystem maps that a small runtime reads from SSD and adds to a request only when that request needs them, with no vector database and no change to the model weights. `eurokitty` has no cartridge command yet; dedicated Apple Silicon Metal EXL3 stays Phase 2 (portable `llama.cpp` `mix-d200` and community `mlx-community` `oQ4e-mtp` are the recommended Mac paths today).
 
 <table>
 <tr>
 <td align="center" width="50%">
 <img src="https://abliter8-ai.b-cdn.net/a8-github/BB8E23CF-2554-4AFB-B1C2-A21C84E21ACF.png" alt="Engine-Kitty kittyCart" width="160" /><br/>
 <b>Engine-Kitty · <code>kittyCart</code> (Phase 2 WIP)</b><br/>
-<sub>Adaptable engram cartridge for engine, runtime tuning, and inference workflows.</sub>
+<sub>Knowledge cartridge for local inference runtimes, tuning and hardware pitfalls.</sub>
 </td>
 <td align="center" width="50%">
 <img src="https://abliter8-ai.b-cdn.net/a8-github/EAF6F63F-B453-4CAB-BFAA-DFD4433A3F7B.png" alt="Agent-Kitty kittyCart" width="160" /><br/>
 <b>Agent-Kitty · <code>kittyCart</code> (Phase 2 WIP)</b><br/>
-<sub>Adaptable engram cartridge for agentic coding, tool-use, and chat workflows.</sub>
+<sub>Knowledge cartridge for agent configuration, tool use and failure recovery.</sub>
 </td>
 </tr>
 </table>
+
+<a name="contributing"></a>
+## <img src="https://get.abliter8.ai/doc-assets/contributing.png" alt="Contributing" height="58">
+
+```bash
+git clone https://github.com/abliter8-ai/euroKitty.git
+cd euroKitty
+python3 -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m pytest -q
+.venv/bin/python -c "from eurokitty.catalog import load_catalog, verify_bundled_patches; cat = load_catalog(); verify_bundled_patches(cat); print('Catalog OK:', len(cat['engines']), 'engines')"
+```
+
+CI runs the tests and the catalogue check on Python 3.10 and 3.12, then builds the distribution. Every engine commit, weight revision and patch digest lives in [`src/eurokitty/catalog/catalog.json`](https://github.com/abliter8-ai/euroKitty/blob/main/src/eurokitty/catalog/catalog.json): a pin changes there, not in engine code. [`AGENTS.md`](https://github.com/abliter8-ai/euroKitty/blob/main/AGENTS.md) holds the conventions for contributors and coding agents.
 
 <a name="licence"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/licence.png" alt="Licence" height="58">
