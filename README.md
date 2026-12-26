@@ -1,6 +1,6 @@
-**Agents** · Read [AGENTS.md](./AGENTS.md) before setup. [Project data](./docs/abliter8/repo.json)
+**Agents** · Read [AGENTS.md](https://github.com/abliter8-ai/euroKitty/blob/main/AGENTS.md) before setup. [Project data](https://github.com/abliter8-ai/euroKitty/blob/main/docs/abliter8/repo.json)
 
-![euroKitty hardware-matched installer and catalogue for Mistral 5 NemoChonk Nano 95B-A7B across 9 Phase 1 engines.](./docs/abliter8/hero.png)
+![euroKitty hardware-matched installer and catalogue for Mistral 5 NemoChonk Nano 95B-A7B across 9 Phase 1 engines.](https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/docs/abliter8/hero.png)
 
 # euroKitty
 
@@ -85,7 +85,7 @@ eurokitty breadchonk bake --model ./Mistral5-Nemochonk-Nano-FITQ2-3.15bpw --out 
 
 Six complete hardware and engine builds running Mistral 5 NemoChonk Nano 95B locally with speculative drafting enabled. Engines, quantisations, prompt sets, and memory tiers differ; compare each row as a tested end-to-end system.
 
-![Six measured single-stream setups span 73.0 to 116.4 tokens per second, from a 24 GB RX 7900 XTX to dual DGX Sparks.](./docs/abliter8/results.png)
+![Six measured single-stream setups span 73.0 to 116.4 tokens per second, from a 24 GB RX 7900 XTX to dual DGX Sparks.](https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/docs/abliter8/results.png)
 
 | Hardware | One user (tok/s) | Engine & Quant |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ A single 16 GB RTX 5070 Ti (107.0 tok/s on Basalt v8) lands within 3.5 tok/s of 
 
 Combined generation throughput across 1, 4, and 8 concurrent requests at 2K context on a 16 GB RTX 5070 Ti with host DDR4 expert streaming. Separate workload from the P1–P6 solo ladder above.
 
-![At four simultaneous requests the 2.18 bpw pack reached 92.2 tokens per second total, while 3.16 bpw reached 66.8 tokens per second.](./docs/abliter8/scaling.png)
+![At four simultaneous requests the 2.18 bpw pack reached 92.2 tokens per second total, while 3.16 bpw reached 66.8 tokens per second.](https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/docs/abliter8/scaling.png)
 
 | Concurrent requests | 2.18 bpw total (tokens/s) | 3.16 bpw total (tokens/s) |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ On a 16 GB desktop GPU, 2.18 bpw peaks at 92.2 tok/s aggregate across 4 streams 
 
 Measured 16-stream concurrent aggregate throughput on AMD Radeon 8060S (128 GB LPDDR5X-8533) comparing Wave32 Crucible FITQ 2.0 (1.9 and 3.15 bpw), Cheblan speedy-ht4 (50.34 GiB), and pure-FITQ 2.0 faf (37.99 GiB). Solo B=1 decode and prefill still favour speedy-ht4.
 
-![At B=16 concurrency on Strix Halo, Crucible FITQ 2.0 reaches 288.2 tok/s at 1.9 bpw and 270.6 tok/s at 3.15 bpw, compared with 212.6 tok/s on speedy-ht4 and 176.3 tok/s on faf FITQ 2.0.](./docs/abliter8/halo_fitq2.png)
+![At B=16 concurrency on Strix Halo, Crucible FITQ 2.0 reaches 288.2 tok/s at 1.9 bpw and 270.6 tok/s at 3.15 bpw, compared with 212.6 tok/s on speedy-ht4 and 176.3 tok/s on faf FITQ 2.0.](https://raw.githubusercontent.com/abliter8-ai/euroKitty/main/docs/abliter8/halo_fitq2.png)
 
 | Engine & Pack | B=16 total (tok/s) | Size / 4x10 |
 | --- | --- | --- |

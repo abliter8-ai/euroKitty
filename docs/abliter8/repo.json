@@ -2,7 +2,7 @@
   "version": 2,
   "repo": "abliter8-ai/euroKitty",
   "title": "euroKitty",
-  "revision": "0a0fef4c55d4f6353b50a8d017ffbbbe6e15fb10",
+  "revision": "53701caca5ce3306e05c3e07a0371fd3fc38562b",
   "reviewed_on": "2026-12-26",
   "description": "Hardware-matched installer, FITQ 2.0/EXL3 catalogue, and BreadChonk CLI for Mistral 5 NemoChonk Nano 95B.",
   "purpose": "euroKitty probes your GPU, APU, and memory pool, selects a verified inference engine and quantisation tier for Mistral 5 NemoChonk-Nano 95B-A7B (GSQ-RCO, mixed-width EXL3, and pure FITQ 2.0), verifies SHA-256 digests, and generates a ready-to-run launcher, health check, client wiring, and BreadChonk v3.0 tooling.",
