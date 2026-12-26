@@ -17,6 +17,8 @@ keywords = [
     "mistral",
     "nemochonk",
     "exl3",
+    "fitq2",
+    "breadchonk",
     "gsq-rco",
     "basalt",
     "crucible",
@@ -34,6 +36,7 @@ dependencies = [
 
 [project.optional-dependencies]
 xet = ["hf-xet>=1.0"]
+breadchonk = ["torch>=2.2", "safetensors>=0.4"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

@@ -33,6 +33,8 @@ def _gpu_summary(hw: HardwareProfile) -> str:
         return ", ".join(f"{g.name} ({g.vram_gib:.1f} GiB, {g.sm_tag})" for g in hw.nvidia_gpus)
     if hw.amd_gpus:
         return ", ".join(f"{g.name} ({g.arch}, {'APU' if g.is_apu else 'dGPU'})" for g in hw.amd_gpus)
+    if hw.intel_gpus:
+        return ", ".join(f"{g.name} (SYCL)" for g in hw.intel_gpus)
     if hw.apple_silicon:
         return f"{hw.apple_silicon.chip} ({hw.apple_silicon.unified_ram_gib:.0f} GiB unified)"
     return "CPU / Vulkan fallback"
@@ -289,3 +291,65 @@ def render_connect(endpoint: EndpointInfo, result: dict[str, Any], *, show_banne
     if "launcher_path" in result:
         grid.add_row("Launcher", str(result["launcher_path"]))
     console.print(Panel(grid, title=title, border_style=BRAND_RED, box=box.ROUNDED))
+
+
+def render_breadchonk_info(info: dict[str, Any], *, show_banner: bool = True) -> None:
+    del show_banner
+    console = make_console()
+    meta = Table.grid(padding=(0, 2))
+    meta.add_column(style=f"bold {MUTED}", no_wrap=True)
+    meta.add_column(style="white")
+    meta.add_row("Adapter", f"{info['adapter_repo_id']} @ {info['adapter_revision'][:12]}")
+    meta.add_row("LoRA Spec", f"rank={info['rank']} · alpha={info['alpha']} · use_rslora={info['use_rslora']} (scale {info['scale']})")
+    meta.add_row("Targets", f"{info['target_projections']} Shard-1 BF16 projections ({info['affected_parameters']:,} params)")
+    meta.add_row("Coverage", info["targets_summary"])
+    meta.add_row("Local Bake", info["bake_command"])
+    console.print(Panel(meta, title=f"[bold {BRAND_RED}]{info['name']}[/bold {BRAND_RED}]", border_style=BRAND_RED, box=box.ROUNDED))
+
+    rt = Table(title="Runtime Engine Support (--breadchonk)", title_justify="left", box=box.ROUNDED, border_style=BORDER)
+    rt.add_column("Engine", style="bold white", no_wrap=True)
+    rt.add_column("Quants", style=AMBER)
+    rt.add_column("Mode", style="white")
+    for row in info["runtime_engines"]:
+        rt.add_row(row["engine"], ", ".join(row["quants"]), row["mode"])
+    console.print(rt)
+
+    baked = Table(title="Pre-Baked Standalone Checkpoints (-loaf)", title_justify="left", box=box.ROUNDED, border_style=BORDER)
+    baked.add_column("Quant", style=f"bold {AMBER}", no_wrap=True)
+    baked.add_column("Hugging Face Repo", style="white")
+    baked.add_column("Engines", style="cyan")
+    for row in info["prebaked_checkpoints"]:
+        baked.add_row(row["quant"], row["repo_id"], ", ".join(row["engines"]))
+    console.print(baked)
+
+
+def render_breadchonk_download(res: dict[str, Any], *, show_banner: bool = True) -> None:
+    del show_banner
+    console = make_console()
+    mode = "DRY RUN" if res["dry_run"] else "DOWNLOADED"
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style=f"bold {MUTED}", no_wrap=True)
+    grid.add_column(style="white")
+    grid.add_row("Repo", f"{res['repo_id']} @ {res['revision'][:12]}")
+    grid.add_row("Destination", res["dest_dir"])
+    grid.add_row("Adapter", res["adapter_path"])
+    for act in res["actions"]:
+        grid.add_row("Command", act)
+    console.print(Panel(grid, title=f"BreadChonk {mode}", border_style=BRAND_RED, box=box.ROUNDED))
+
+
+def render_breadchonk_bake(res: dict[str, Any], *, show_banner: bool = True) -> None:
+    del show_banner
+    console = make_console()
+    mode = "DRY RUN" if res["dry_run"] else "BAKED"
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style=f"bold {MUTED}", no_wrap=True)
+    grid.add_column(style="white")
+    grid.add_row("Source", f"{res['model_dir']} ({res['source_layout']})")
+    grid.add_row("Output", res["out_dir"])
+    grid.add_row("Merge Source", res["merge_source"])
+    grid.add_row("Projections", f"{res['projections_replaced']} BF16 targets ({res['tensors_stripped']} source keys replaced)")
+    grid.add_row("Merged Shard", res["merged_shard"])
+    if res.get("merged_shard_sha256"):
+        grid.add_row("SHA-256", res["merged_shard_sha256"])
+    console.print(Panel(grid, title=f"BreadChonk Bake [{mode}]", border_style=BRAND_RED, box=box.ROUNDED))

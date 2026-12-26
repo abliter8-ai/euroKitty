@@ -1,4 +1,4 @@
-"""Install and launch planner for universal ggml-org/llama.cpp fallback."""
+"""Install and launch planner for universal ggml-org/llama.cpp fallback (pinned b13723)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ def build_llamacpp_plan(
     vision: bool = True,
     drafter: str | None = None,
     ablate: bool = False,
+    breadchonk: bool = False,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
@@ -39,6 +40,12 @@ def build_llamacpp_plan(
     chosen_quant = quant or eng["default_quant"]
     if chosen_quant not in eng["supported_quants"]:
         raise ValueError(f"Unsupported llamacpp quant {chosen_quant!r}; expected one of {eng['supported_quants']}")
+    if breadchonk:
+        raise ValueError(
+            "llama.cpp requires GGUF-format LoRA adapters and cannot load raw PEFT safetensors directly. "
+            "Use `--engine strata --quant fitq2-1.9bpw --breadchonk`, `--engine gufo --breadchonk`, "
+            "`--engine tensorfold --breadchonk`, or `--engine hyperflare --quant fitq2-3.15bpw-loaf`."
+        )
 
     gguf_repo = catalog["huggingface_repos"]["gguf"]
     models_dir = prefix / "models" / "gguf"
@@ -50,7 +57,7 @@ def build_llamacpp_plan(
         patterns.append(gguf_repo["mmproj_file"])
         main_hashes[gguf_repo["mmproj_file"]] = gguf_repo["mmproj_sha256"]
 
-    downloads = (
+    downloads: tuple[WeightDownload, ...] = (
         WeightDownload(
             repo_id=gguf_repo["repo_id"],
             revision=gguf_repo["revision"],
@@ -72,21 +79,21 @@ def build_llamacpp_plan(
     else:
         asset_filter = "ubuntu-x64.tar.gz"
 
-    server = eng_dir / "bin" / "llama-server"
+    # Always pin a verified build release (releases/latest on ggml-org/llama.cpp can point to non-binary tags like v1.2.0).
+    tag = eng["lora_release"]
+    archive = f"llama-{tag}-bin-{asset_filter}"
+    url = f"{eng['repo_url'].removesuffix('.git')}/releases/download/{tag}/{archive}"
+    checksum = eng["lora_release_sha256"][asset_filter]
+    check = "shasum -a 256" if hw.os_name == "Darwin" else "sha256sum"
+    install_script = (
+        f"set -eu; curl -fsSL {url} -o {archive}; "
+        f"echo '{checksum}  {archive}' | {check} -c -; "
+        f"tar -xzf {archive}"
+    )
+    server = eng_dir / f"llama-{tag}" / "llama-server"
+
+    adapter = gguf_repo["lora_file"]
     if ablate:
-        # The stable Homebrew build predates NemoChonk. Keep this release isolated.
-        tag = eng["lora_release"]
-        archive = f"llama-{tag}-bin-{asset_filter}"
-        url = f"{eng['repo_url'].removesuffix('.git')}/releases/download/{tag}/{archive}"
-        checksum = eng["lora_release_sha256"][asset_filter]
-        check = "shasum -a 256" if hw.os_name == "Darwin" else "sha256sum"
-        install_script = (
-            f"set -eu; curl -fsSL {url} -o {archive}; "
-            f"echo '{checksum}  {archive}' | {check} -c -; "
-            f"tar -xzf {archive}"
-        )
-        server = eng_dir / f"llama-{tag}" / "llama-server"
-        adapter = gguf_repo["lora_file"]
         downloads = (
             WeightDownload(
                 repo_id=gguf_repo["repo_id"],
@@ -98,27 +105,12 @@ def build_llamacpp_plan(
             ),
             *downloads,
         )
-    else:
-        install_script = (
-            f"set -e; mkdir -p {eng_dir}; "
-            f"if command -v llama-server >/dev/null 2>&1; then "
-            f"  mkdir -p {eng_dir}/bin && ln -sf \"$(command -v llama-server)\" {eng_dir}/bin/llama-server; exit 0; "
-            f"fi; "
-            f"URL=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest "
-            f"| python3 -c \"import json,sys; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if a['name'].endswith('{asset_filter}') and a['name'].startswith('llama-')), ''))\"); "
-            f"if [ -n \"$URL\" ]; then "
-            f"  curl -fsSL \"$URL\" -o {eng_dir}/llama.tar.gz && tar -xzf {eng_dir}/llama.tar.gz -C {eng_dir}; "
-            f"  BIN=$(find {eng_dir} -name llama-server -type f | head -n 1); "
-            f"  mkdir -p {eng_dir}/bin && ln -sf \"$BIN\" {eng_dir}/bin/llama-server; "
-            f"else "
-            f"  echo 'No matching prebuilt asset for {asset_filter}; install llama.cpp manually or via brew/package manager.' >&2; exit 1; "
-            f"fi"
-        )
+
     engine_cmds = (
         BuildCommand(
-            cwd=str(eng_dir if ablate else prefix),
+            cwd=str(eng_dir),
             cmd=("bash", "-c", install_script),
-            description="Install prebuilt ggml-org/llama.cpp binary (MIT)",
+            description=f"Install SHA-256 verified ggml-org/llama.cpp {tag} binary ({eng['license']})",
         ),
     )
 
@@ -137,12 +129,14 @@ def build_llamacpp_plan(
     ]
     if low_mem_mac:
         args.append("--no-warmup")
-    args.extend([
-        "--host",
-        host,
-        "--port",
-        str(port),
-    ])
+    args.extend(
+        [
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ]
+    )
     if vision:
         args.extend(["--mmproj", str(models_dir / gguf_repo["mmproj_file"])])
     if n_cpu_moe is not None:
@@ -166,7 +160,7 @@ def build_llamacpp_plan(
         args.extend(["--lora-scaled", f"{models_dir / adapter}:0", "--lora-init-without-apply"])
         warnings.append(
             'Aligned by default. Add "lora": [{"id": 0, "scale": 1.0}] to the request body '
-            'on /completion or /v1/chat/completions to apply the adapter.'
+            "on /completion or /v1/chat/completions to apply the adapter."
         )
 
     return InstallPlan(
@@ -187,7 +181,7 @@ def build_llamacpp_plan(
             vision_enabled=vision,
         ),
         license_notes=(
-            f"ggml-org/llama.cpp is licensed under {eng['license']}.",
+            f"ggml-org/llama.cpp ({tag}) is licensed under {eng['license']}.",
             "GGUF and mmproj-BF16 inherit Mistral 5 Ecosystem Open-Weight License.",
         ),
         warnings=tuple(warnings),

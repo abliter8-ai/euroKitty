@@ -11,6 +11,7 @@ from typing import Any
 
 from eurokitty import __version__
 from eurokitty.banner import select_banner
+from eurokitty.breadchonk import bake_breadchonk, download_breadchonk_lora, get_breadchonk_info
 from eurokitty.catalog import load_catalog, verify_bundled_patches
 from eurokitty.clients import (
     connect_omp,
@@ -23,6 +24,9 @@ from eurokitty.doctor import run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
 from eurokitty.engines.base import materialise_install
 from eurokitty.ui import (
+    render_breadchonk_bake,
+    render_breadchonk_download,
+    render_breadchonk_info,
     render_catalog,
     render_connect,
     render_detect,
@@ -161,6 +165,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         vision=vision,
         drafter=args.drafter,
         ablate=bool(ablate),
+        breadchonk=bool(args.breadchonk),
         host=args.host,
         port=args.port,
     )
@@ -252,6 +257,48 @@ def cmd_banner(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_breadchonk(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    action = args.breadchonk_action
+    if action == "info":
+        info = get_breadchonk_info(catalog)
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return 0
+        render_breadchonk_info(info, show_banner=not args.no_banner)
+        return 0
+
+    if action == "download":
+        dest = Path(args.dest).expanduser() if args.dest else (_default_prefix(args.prefix) / "models" / "breadchonk-lora")
+        res = download_breadchonk_lora(catalog, dest, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        render_breadchonk_download(res, show_banner=not args.no_banner)
+        return 0
+
+    if action == "bake":
+        res = bake_breadchonk(
+            model_dir=Path(args.model),
+            out_dir=Path(args.out),
+            catalog=catalog,
+            adapter_dir=Path(args.adapter) if args.adapter else None,
+            base_dir=Path(args.base_dir) if args.base_dir else None,
+            merged_bf16_path=Path(args.merged_bf16) if args.merged_bf16 else None,
+            from_published_merged=bool(args.from_published_merged),
+            dry_run=args.dry_run,
+            force=bool(args.force),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        render_breadchonk_bake(res, show_banner=not args.no_banner)
+        return 0
+
+    print(f"Unknown breadchonk subcommand: {action}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="eurokitty",
@@ -285,6 +332,12 @@ def build_parser() -> argparse.ArgumentParser:
     abl = p_ins.add_mutually_exclusive_group()
     abl.add_argument("--ablate", dest="ablate", action="store_true", default=None)
     abl.add_argument("--no-ablate", dest="ablate", action="store_false")
+    p_ins.add_argument(
+        "--breadchonk",
+        action="store_true",
+        default=False,
+        help="Attach BreadChonk v3.0 rsLoRA at runtime (Strata FITQ2, Gufo, TensorFold)",
+    )
     p_ins.add_argument("--prefix", default=DEFAULT_PREFIX)
     p_ins.add_argument("--host", default="127.0.0.1")
     p_ins.add_argument("--port", type=int, default=8080)
@@ -323,6 +376,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_con.add_argument("--dry-run", action="store_true")
     p_con.add_argument("--json", action="store_true")
     p_con.set_defaults(func=cmd_connect)
+
+    p_bc = sub.add_parser(
+        "breadchonk",
+        help="Inspect, download, or bake BreadChonk v3.0 rsLoRA (chleba/breadchonk-nano-95b-lora)",
+    )
+    bc_sub = p_bc.add_subparsers(dest="breadchonk_action", required=True)
+
+    p_bc_info = bc_sub.add_parser("info", help="Show BreadChonk v3.0 geometry, supported engines, and pre-baked -loaf packs")
+    p_bc_info.add_argument("--json", action="store_true")
+    p_bc_info.set_defaults(func=cmd_breadchonk)
+
+    p_bc_dl = bc_sub.add_parser("download", help="Download and SHA-256-verify BreadChonk v3.0 rsLoRA files")
+    p_bc_dl.add_argument("--prefix", default=DEFAULT_PREFIX)
+    p_bc_dl.add_argument("--dest", default=None, help="Explicit output directory override")
+    p_bc_dl.add_argument("--dry-run", action="store_true")
+    p_bc_dl.add_argument("--json", action="store_true")
+    p_bc_dl.set_defaults(func=cmd_breadchonk)
+
+    p_bc_bake = bc_sub.add_parser("bake", help="Bake BreadChonk v3.0 (88 BF16 projections) into a standalone checkpoint")
+    p_bc_bake.add_argument("--model", required=True, help="Source HF/FITQ2/EXL3 checkpoint directory (never mutated)")
+    p_bc_bake.add_argument("--out", required=True, help="Output directory for the baked standalone checkpoint")
+    p_bc_bake.add_argument("--adapter", default=None, help="Directory with BreadChonk adapter_model.safetensors (auto-downloaded if omitted)")
+    p_bc_bake.add_argument("--base-dir", default=None, help="Base BF16 checkpoint dir (required for local rsLoRA merge on quantized models)")
+    p_bc_bake.add_argument("--merged-bf16", default=None, help="Path to an existing breadchonk-merged-bf16.safetensors shard")
+    p_bc_bake.add_argument(
+        "--from-published-merged",
+        action="store_true",
+        help="Download the verified 1.84 GB pre-merged BreadChonk BF16 shard from Hugging Face instead of merging locally",
+    )
+    p_bc_bake.add_argument("--force", action="store_true", help="Allow baking even if source already has BreadChonk markers")
+    p_bc_bake.add_argument("--dry-run", action="store_true")
+    p_bc_bake.add_argument("--json", action="store_true")
+    p_bc_bake.set_defaults(func=cmd_breadchonk)
 
     return parser
 

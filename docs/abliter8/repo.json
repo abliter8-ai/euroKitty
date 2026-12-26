@@ -1,0 +1,237 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/euroKitty",
+  "title": "euroKitty",
+  "revision": "0a0fef4c55d4f6353b50a8d017ffbbbe6e15fb10",
+  "reviewed_on": "2026-12-26",
+  "description": "Hardware-matched installer, FITQ 2.0/EXL3 catalogue, and BreadChonk CLI for Mistral 5 NemoChonk Nano 95B.",
+  "purpose": "euroKitty probes your GPU, APU, and memory pool, selects a verified inference engine and quantisation tier for Mistral 5 NemoChonk-Nano 95B-A7B (GSQ-RCO, mixed-width EXL3, and pure FITQ 2.0), verifies SHA-256 digests, and generates a ready-to-run launcher, health check, client wiring, and BreadChonk v3.0 tooling.",
+  "limitations": "A 16 GB graphics card or 32 GB laptop can run the full 95.2B model locally, but total system RAM, NVMe bandwidth, context length, and optional vision weights still bound usable throughput. Preview every plan with --dry-run before downloading multi-gigabyte checkpoints.",
+  "hero": {
+    "display": "euroKitty",
+    "provider_icon": "model.mistral",
+    "platform": "9 Phase 1 Engines  /  EXL3 & FITQ 2.0",
+    "subtitle": "NemoChonk Nano 95B-A7B",
+    "alt": "euroKitty hardware-matched installer and catalogue for Mistral 5 NemoChonk Nano 95B-A7B across 9 Phase 1 engines.",
+    "expert_count": 512,
+    "experts_per_token": 10,
+    "source": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/001e8a39c5a0559a4da5683056bcc5547f0a2a18/README.md"
+  },
+  "checks": [
+    {
+      "requires": "Python 3.10 or newer with `euroKitty` installed (`uv tool install --prerelease=allow --with hf-xet euroKitty`, or editable checkout via `pip install -e '.[dev]'`). No GPU or weight download is needed for planning.",
+      "command": "eurokitty detect\neurokitty install --dry-run\neurokitty breadchonk info",
+      "expected": "Prints detected accelerator/memory profile, ranked Phase 1 engine and quantisation options, SHA-256-pinned download plan (zero files fetched), and BreadChonk v3.0 runtime/bake targets.",
+      "status": "Verified locally in test suite (`pytest -q`, all-quant dry-run audit across 9 engines).",
+      "source": "https://github.com/abliter8-ai/euroKitty/blob/main/tests/test_engines_and_cli.py"
+    }
+  ],
+  "support": [
+    {
+      "system": "NVIDIA RTX PRO 6000 · 96 GB",
+      "status": "Measured (TensorFold CUDA)",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+    },
+    {
+      "system": "Dual DGX Spark · 2x 128 GB GB10 (RoCEv2 TP=2)",
+      "status": "Measured (Hyperflare b12x Arm 3a)",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+    },
+    {
+      "system": "DGX Spark / RTX Spark · 32–128 GB GB10",
+      "status": "Measured (Hyperflare b12x & Basalt v8)",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+    },
+    {
+      "system": "NVIDIA RTX 5070 Ti · 16 GB",
+      "status": "Measured (Basalt v8 EXL3 & FITQ 2.0)",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+    },
+    {
+      "system": "NVIDIA RTX 3090 · 24 GB",
+      "status": "Measured (Strata EXL3 v2)",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html"
+    },
+    {
+      "system": "AMD Strix Halo · 64–128 GB UMA (gfx1151)",
+      "status": "Measured (faf 2.3.1, Crucible C4/FITQ2, Gufo 0.1.4, Radiance 2.12.0)",
+      "source": "https://artifacts.abliter8.ai/reports/fitq2-nemochonk-nano-95b.html"
+    },
+    {
+      "system": "AMD Radeon RX 7900 XTX / RX 6800 · 16–24 GB",
+      "status": "Measured (Strata FITQ 2.0 + BreadChonk)",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon"
+    },
+    {
+      "system": "Intel Arc SYCL / Apple Silicon Metal / CPU",
+      "status": "Supported (Strata v0.2.44 GGUF & pinned llama.cpp b13723)",
+      "source": "https://github.com/Niko1221/Strata/releases/tag/v0.2.44"
+    }
+  ],
+  "charts": {
+    "results": {
+      "type": "bars",
+      "title": "Single-stream hardware ladder",
+      "caption": "NemoChonk Nano 95B · Measured solo decode (C=1) across six consumer & UMA platforms",
+      "alt": "Six measured single-stream setups span 73.0 to 116.4 tokens per second, from a 24 GB RX 7900 XTX to dual DGX Sparks.",
+      "method": "Six complete hardware and engine builds running Mistral 5 NemoChonk Nano 95B locally with speculative drafting enabled. Engines, quantisations, prompt sets, and memory tiers differ; compare each row as a tested end-to-end system.",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html",
+      "source_label": "abliter8.ai benchmark reports",
+      "takeaway": "A single 16 GB RTX 5070 Ti (107.0 tok/s on Basalt v8) lands within 3.5 tok/s of a 128 GB DGX Spark solo, while a 24 GB RX 7900 XTX reaches 73.0 tok/s with FITQ 2.0 1.90 bpw on Strata HIP.",
+      "better": "higher",
+      "row_title": "Hardware",
+      "unit": "tok/s",
+      "places": 1,
+      "series": [
+        {
+          "key": "decode",
+          "label": "One user"
+        }
+      ],
+      "columns": [
+        {
+          "key": "hint",
+          "label": "Engine & Quant"
+        }
+      ],
+      "rows": [
+        {
+          "label": "Two DGX Sparks · TP=2",
+          "hint": "Hyperflare Arm 3a · 3.16 EXL3",
+          "decode": 116.4
+        },
+        {
+          "label": "DGX Spark · 128 GB",
+          "hint": "Basalt v8 · 2.18 EXL3",
+          "decode": 110.5
+        },
+        {
+          "label": "RTX 5070 Ti · 16 GB",
+          "hint": "Basalt v8 · 2.18 EXL3",
+          "decode": 107
+        },
+        {
+          "label": "RTX 3090 · 24 GB",
+          "hint": "Strata EXL3 v2 · 2.18 EXL3",
+          "decode": 89.3
+        },
+        {
+          "label": "Strix Halo · 128 GB",
+          "hint": "Crucible C4 · s125",
+          "decode": 83
+        },
+        {
+          "label": "RX 7900 XTX · 24 GB",
+          "hint": "Strata HIP · FITQ2 1.90",
+          "decode": 73
+        }
+      ]
+    },
+    "scaling": {
+      "type": "scaling",
+      "title": "Throughput under load on 16 GB RTX 5070 Ti",
+      "caption": "NemoChonk Nano 95B · Basalt v8 · 2K decode total throughput across active requests",
+      "alt": "At four simultaneous requests the 2.18 bpw pack reached 92.2 tokens per second total, while 3.16 bpw reached 66.8 tokens per second.",
+      "source": "https://artifacts.abliter8.ai/reports/nemochonk-nano-exl3-gsq-rco-results.html",
+      "method": "Combined generation throughput across 1, 4, and 8 concurrent requests at 2K context on a 16 GB RTX 5070 Ti with host DDR4 expert streaming. Separate workload from the P1–P6 solo ladder above.",
+      "takeaway": "On a 16 GB desktop GPU, 2.18 bpw peaks at 92.2 tok/s aggregate across 4 streams before PCIe transfer overhead lowers 8-stream total throughput to 80.4 tok/s.",
+      "labels": [
+        "2.18 bpw",
+        "3.16 bpw"
+      ],
+      "places": 1,
+      "rows": [
+        {
+          "concurrency": 1,
+          "focus": 86.7,
+          "reference": 72.1
+        },
+        {
+          "concurrency": 4,
+          "focus": 92.2,
+          "reference": 66.8
+        },
+        {
+          "concurrency": 8,
+          "focus": 80.4,
+          "reference": 58.6
+        }
+      ]
+    },
+    "halo_fitq2": {
+      "type": "bars",
+      "title": "Strix Halo B=16 aggregate: FITQ 2.0 vs speedy-ht4",
+      "caption": "AMD Radeon 8060S (128 GB UMA) · Concurrent B=16 aggregate decode with speculative drafting",
+      "alt": "At B=16 concurrency on Strix Halo, Crucible FITQ 2.0 reaches 288.2 tok/s at 1.9 bpw and 270.6 tok/s at 3.15 bpw, compared with 212.6 tok/s on speedy-ht4 and 176.3 tok/s on faf FITQ 2.0.",
+      "method": "Measured 16-stream concurrent aggregate throughput on AMD Radeon 8060S (128 GB LPDDR5X-8533) comparing Wave32 Crucible FITQ 2.0 (1.9 and 3.15 bpw), Cheblan speedy-ht4 (50.34 GiB), and pure-FITQ 2.0 faf (37.99 GiB). Solo B=1 decode and prefill still favour speedy-ht4.",
+      "source": "https://artifacts.abliter8.ai/reports/fitq2-nemochonk-nano-95b.html",
+      "source_label": "FITQ 2.0 NemoChonk report",
+      "takeaway": "Pure-FITQ 2.0 saves 12.35 GiB in .faf (37.99 GiB) and scales to 270.6–288.2 tok/s at B=16 in Wave32 Crucible (38/40 = 95.0% 4x10 at 3.15 bpw), while speedy-ht4 remains fastest for single-stream Strix Halo decode and prefill.",
+      "better": "higher",
+      "row_title": "Engine & Pack",
+      "unit": "tok/s",
+      "places": 1,
+      "series": [
+        {
+          "key": "agg",
+          "label": "B=16 total"
+        }
+      ],
+      "columns": [
+        {
+          "key": "hint",
+          "label": "Size / 4x10"
+        }
+      ],
+      "rows": [
+        {
+          "label": "Crucible FITQ2 1.9 bpw",
+          "hint": "35/40 (87.5%)",
+          "agg": 288.2
+        },
+        {
+          "label": "Crucible FITQ2 3.15 bpw",
+          "hint": "38/40 (95.0%)",
+          "agg": 270.6
+        },
+        {
+          "label": "faf speedy-ht4",
+          "hint": "50.34 GiB",
+          "agg": 212.6
+        },
+        {
+          "label": "faf FITQ2 3.15 bpw",
+          "hint": "37.99 GiB · 38/40",
+          "agg": 176.3
+        }
+      ]
+    }
+  },
+  "revision_url": "https://github.com/abliter8-ai/euroKitty/tree/0a0fef4c55d4f6353b50a8d017ffbbbe6e15fb10",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "model.mistral",
+      "label": "Mistral",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/mistral.png",
+      "sha256": "08168d8c61688cbd999b7553deba0c382096301ea0f36ef2797c3cd889b049d8"
+    }
+  ]
+}

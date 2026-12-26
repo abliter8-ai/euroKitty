@@ -4,7 +4,9 @@ from eurokitty.detect import (
     AmdGpu,
     AppleSiliconInfo,
     HardwareProfile,
+    IntelGpu,
     NvidiaGpu,
+    parse_intel_lspci,
     parse_meminfo,
     parse_nvidia_dgx_spark_mem,
     parse_nvidia_smi,
@@ -56,6 +58,14 @@ Agent 1
     assert amd_300[0].is_apu is True
 
     assert abs(parse_meminfo("MemTotal:       131800000 kB\n") - 125.69) < 0.05
+
+    lspci_out = (
+        "00:02.0 VGA compatible controller: Intel Corporation UHD Graphics 770\n"
+        "03:00.0 VGA compatible controller: Intel Corporation Battlemage G21 [Arc B580]\n"
+    )
+    intel = parse_intel_lspci(lspci_out)
+    assert len(intel) == 1
+    assert "Arc B580" in intel[0].name
 
 
 def test_strix_halo_recommendations() -> None:
@@ -260,6 +270,23 @@ def test_radeon_dgpu_recommendations() -> None:
     assert hw.hardware_class == "amd_radeon_dgpu"
     recs, _ = recommend(hw)
     assert [r.engine for r in recs] == ["strata", "llamacpp"]
+    assert recs[0].quant == "fitq2-1.9bpw"
+
+
+def test_intel_arc_recommendations() -> None:
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        intel_gpus=[IntelGpu(name="Intel Corporation Battlemage G21 [Arc B580]", vram_mib=12288)],
+    )
+    assert hw.hardware_class == "intel_arc"
+    recs, p2 = recommend(hw)
+    assert [r.engine for r in recs] == ["strata", "llamacpp"]
+    assert recs[0].quant == "gguf-mix-d200"
+    assert "SYCL" in recs[0].reason
+    assert p2 == []
 
 
 def test_apple_silicon_and_cpu_fallback() -> None:
@@ -272,9 +299,11 @@ def test_apple_silicon_and_cpu_fallback() -> None:
     )
     assert mac.hardware_class == "apple_silicon"
     recs_mac, p2_mac = recommend(mac)
-    assert [r.engine for r in recs_mac] == ["llamacpp"]
+    assert [r.engine for r in recs_mac] == ["llamacpp", "strata"]
     assert recs_mac[0].vision_default is False
     assert "51.8 GiB" in recs_mac[0].notes
+    assert recs_mac[1].quant == "gguf-mix-d200"
+    assert recs_mac[1].vision_default is False
     assert [n.engine for n in p2_mac] == ["apple_silicon_metal"]
 
     mac_96 = HardwareProfile(

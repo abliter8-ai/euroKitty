@@ -50,6 +50,16 @@ class AmdGpu:
 
 
 @dataclass(frozen=True)
+class IntelGpu:
+    name: str
+    vram_mib: int = 0
+
+    @property
+    def vram_gib(self) -> float:
+        return round(self.vram_mib / 1024.0, 2)
+
+
+@dataclass(frozen=True)
 class AppleSiliconInfo:
     chip: str
     unified_ram_gib: float
@@ -63,6 +73,7 @@ class HardwareProfile:
     free_disk_gib: float
     nvidia_gpus: list[NvidiaGpu] = field(default_factory=list)
     amd_gpus: list[AmdGpu] = field(default_factory=list)
+    intel_gpus: list[IntelGpu] = field(default_factory=list)
     apple_silicon: AppleSiliconInfo | None = None
     has_vulkan: bool = False
 
@@ -107,6 +118,8 @@ class HardwareProfile:
             return "ryzen_ai_apu"
         if self.amd_gpus:
             return "amd_radeon_dgpu"
+        if self.intel_gpus:
+            return "intel_arc"
         if self.apple_silicon is not None:
             return "apple_silicon"
         return "cpu_or_vulkan"
@@ -123,6 +136,7 @@ class HardwareProfile:
                 for g in self.nvidia_gpus
             ],
             "amd_gpus": [{**asdict(g), "vram_gib": g.vram_gib} for g in self.amd_gpus],
+            "intel_gpus": [{**asdict(g), "vram_gib": g.vram_gib} for g in self.intel_gpus],
             "apple_silicon": asdict(self.apple_silicon) if self.apple_silicon else None,
             "has_vulkan": self.has_vulkan,
         }
@@ -207,6 +221,23 @@ def parse_rocminfo(output: str) -> list[AmdGpu]:
     return gpus
 
 
+def parse_intel_lspci(output: str) -> list[IntelGpu]:
+    """Extract discrete Intel Arc GPUs (Battlemage / Alchemist) from `lspci` output."""
+    gpus: list[IntelGpu] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not any(tag in line for tag in ("VGA compatible controller", "Display controller", "3D controller")):
+            continue
+        if "Intel" not in line:
+            continue
+        if any(marker in line for marker in ("Arc", "Battlemage", "DG2", "BMG")):
+            name = line.split(":", 2)[-1].strip() if ":" in line else line
+            gpus.append(IntelGpu(name=name))
+    return gpus
+
+
 def parse_meminfo(output: str) -> float:
     m = re.search(r"MemTotal:\s*(\d+)\s*kB", output)
     if not m:
@@ -257,6 +288,10 @@ def detect_hardware(prefix_path: str | None = None) -> HardwareProfile:
     if shutil.which("rocminfo"):
         amd_gpus = parse_rocminfo(_run_text(["rocminfo"]))
 
+    intel_gpus: list[IntelGpu] = []
+    if os_name == "Linux" and shutil.which("lspci"):
+        intel_gpus = parse_intel_lspci(_run_text(["lspci"]))
+
     has_vulkan = os_name == "Linux" and (shutil.which("vulkaninfo") is not None or os.path.isdir("/dev/dri"))
 
     return HardwareProfile(
@@ -266,6 +301,7 @@ def detect_hardware(prefix_path: str | None = None) -> HardwareProfile:
         free_disk_gib=free_disk_gib,
         nvidia_gpus=nvidia_gpus,
         amd_gpus=amd_gpus,
+        intel_gpus=intel_gpus,
         apple_silicon=apple_info,
         has_vulkan=has_vulkan,
     )
@@ -287,14 +323,15 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 quant="speedy_ht4",
                 drafter_default="mtp-d2",
                 notes=(
-                    "64 GB UMA uses low-memory=adapt + NVMe prompt-cache spill (50.3 GiB text / 53.5 GiB + vision.faf); 96-128 GB adds ~47 GiB in-RAM prompt cache."
+                    "64 GB UMA uses low-memory=adapt + NVMe prompt-cache spill (50.3 GiB text / 53.5 GiB + vision.faf); "
+                    "for 12.35 GiB extra KV headroom, try --quant fitq2-3.15bpw (37.99 GiB, 38/40 4x10, 52.6/81.0 tok/s)."
                     if is_64g
                     else ""
                 ),
                 reason=(
-                    "Max solo Strix Halo performance: faf 2.1.1+ fits 64 GB UMA cleanly via low-memory=adapt + NVMe prompt cache (~75-81 tok/s, vision.faf)."
+                    "Max solo Strix Halo performance: faf 2.3.1 fits 64 GB UMA cleanly via low-memory=adapt + NVMe prompt cache (~75-81 tok/s, vision.faf); also supports compact fitq2-3.15bpw (37.99 GiB)."
                     if is_64g
-                    else "Max solo Strix Halo performance: upstream faf 2.1.1+ ships native packages/containers with vision.faf and ~75-81 tok/s."
+                    else "Max solo Strix Halo performance: upstream faf 2.3.1 ships native packages/containers with vision.faf and ~75-81 tok/s (optional fitq2-3.15bpw saves 12.35 GiB)."
                 ),
             )
         )
@@ -311,9 +348,9 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                     else ""
                 ),
                 reason=(
-                    "Max solo Strix Halo performance: Crucible C4 (83-89 tok/s) runs cleanly on 64 GB UMA text-only (--no-vision, 56.6 GiB) with SSD KV spill and per-request --ablate."
+                    "Max solo Strix Halo performance: Crucible C4 (83-89 tok/s) runs cleanly on 64 GB UMA text-only (--no-vision, 56.6 GiB) with SSD KV spill; also supports v0.59.0 full-k54 and FITQ2 3.15/1.9 bpw (270.6-288.2 tok/s B=16, 38/40 4x10)."
                     if is_64g
-                    else "Crucible unlocks 83-89 tok/s on Strix Halo with BF16 vision, s125 depth-5 MTP, and per-request --ablate support."
+                    else "Crucible unlocks 83-89 tok/s on Strix Halo (C4), v0.59.0 full-k54, or FITQ2 3.15/1.9 bpw (270.6-288.2 tok/s B=16, 38/40 4x10) with per-request --ablate support."
                 ),
             )
         )
@@ -627,9 +664,12 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
             Recommendation(
                 rank=1,
                 engine="strata",
-                quant="2.18bpw",
+                quant="fitq2-1.9bpw",
                 drafter_default="s125",
-                reason="Discrete AMD Radeon dGPU: Strata HIP/ROCm path for multi-tier VRAM + host RAM MoE pooling.",
+                reason=(
+                    "Discrete AMD Radeon dGPU (RX 6000/7900/9070): Strata FITQ2 1.9bpw ships a prebuilt multi-arch RDNA HIP binary "
+                    "(73 tok/s, 46/48 on RX 7900 XTX, 97.6% VRAM hit rate; optional fitq2-3.15bpw and --breadchonk rsLoRA)."
+                ),
             )
         )
         recs.append(
@@ -638,6 +678,26 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 engine="llamacpp",
                 quant="mix-d200",
                 reason="Portable Vulkan/ROCm GGUF fallback with BF16 Pixtral projector.",
+            )
+        )
+    elif cls == "intel_arc":
+        recs.append(
+            Recommendation(
+                rank=1,
+                engine="strata",
+                quant="gguf-mix-d200",
+                reason=(
+                    "Intel Arc GPU: upstream Strata v0.2.44 ships a verified prebuilt Linux x86_64 SYCL binary "
+                    "for GSQ-RCO mix-d200 GGUF + BF16 Pixtral vision with dynamic VRAM/RAM expert pooling."
+                ),
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="llamacpp",
+                quant="mix-d200",
+                reason="Portable Vulkan/SYCL GGUF fallback with BF16 Pixtral projector and per-request rank-3 LoRA.",
             )
         )
     elif cls == "apple_silicon":
@@ -654,7 +714,17 @@ def recommend(hw: HardwareProfile, catalog: dict[str, Any] | None = None) -> tup
                 quant="mix-d200",
                 vision_default=vision_ok,
                 notes=notes,
-                reason="Apple Silicon Metal fallback via llama.cpp (64 GB+ unified memory recommended for full GPU offload).",
+                reason="Apple Silicon Metal fallback via llama.cpp b13723 (64 GB+ unified memory recommended for full GPU offload).",
+            )
+        )
+        recs.append(
+            Recommendation(
+                rank=2,
+                engine="strata",
+                quant="gguf-mix-d200",
+                vision_default=False,
+                notes="Upstream Strata v0.2.44 ships a prebuilt macOS arm64 Metal binary (text-only; no --mmproj on Metal).",
+                reason="Native Strata v0.2.44 Metal binary for GSQ-RCO mix-d200 GGUF with dynamic unified-memory expert pooling.",
             )
         )
         p2.append(

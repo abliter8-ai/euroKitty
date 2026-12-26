@@ -15,7 +15,7 @@ import pytest
 
 from eurokitty.catalog import load_catalog
 from eurokitty.cli import main as cli_main
-from eurokitty.detect import AmdGpu, HardwareProfile, NvidiaGpu
+from eurokitty.detect import AmdGpu, AppleSiliconInfo, HardwareProfile, IntelGpu, NvidiaGpu
 from eurokitty.doctor import build_split_color_png, run_doctor
 from eurokitty.engines import ENGINE_BUILDERS
 from eurokitty.engines.base import materialise_install
@@ -133,7 +133,7 @@ def test_dry_run_all_phase1_engines(engine: str, tmp_path: Path) -> None:
         assert "max-model-len: 131072" in cfg_txt
         assert "nemochonk-nano-iq8r-s125-abliter8.rad" in res["download_steps"][0]
     elif engine == "gufo":
-        assert "gufo extension install nemochonk_exl3@0.1.3" in res["engine_steps"][0]
+        assert "gufo extension install nemochonk_exl3@0.1.4" in res["engine_steps"][0]
         assert "github.com" not in res["engine_steps"][0]
         assert "gufo model install nemochonk-exl3-3.16bpw" in res["engine_steps"][1]
         assert "serve llm --model nemochonk-exl3-3.16bpw" in flat
@@ -192,13 +192,21 @@ def test_llamacpp_request_lora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_llamacpp_aligned_has_no_adapter(tmp_path: Path) -> None:
+    cat = load_catalog()
+    eng = cat["engines"]["llamacpp"]
     plan = ENGINE_BUILDERS["llamacpp"](
-        hw=_hw_for_engine("llamacpp"), catalog=load_catalog(), prefix=tmp_path, ablate=False
+        hw=_hw_for_engine("llamacpp"), catalog=cat, prefix=tmp_path, ablate=False
     )
     assert len(plan.downloads) == 1
     assert all("abliteration" not in name for name in plan.downloads[0].allow_patterns)
     assert all(not arg.startswith("--lora") for arg in plan.serve.args)
     assert "--mmproj" in plan.serve.args
+    # Aligned path must also use pinned b13723 + SHA-256 verification (never releases/latest)
+    install_cmd = plan.engine_install_cmds[0].cmd[-1]
+    assert "releases/latest" not in install_cmd
+    assert eng["lora_release"] in install_cmd
+    assert eng["lora_release_sha256"]["ubuntu-cuda-13.5-x64.tar.gz"] in install_cmd
+    assert eng["lora_release"] in plan.serve.binary
 
 
 def test_llamacpp_apple_silicon_memory_guards(tmp_path: Path) -> None:
@@ -368,8 +376,129 @@ def test_hyperflare_tiers_tp2_and_steering_v2_converter(tmp_path: Path) -> None:
 
 def test_strata_rejects_unsupported_quant(tmp_path: Path) -> None:
     cat = load_catalog()
-    with pytest.raises(ValueError, match="2.18bpw"):
+    with pytest.raises(ValueError, match="Unsupported strata quant"):
         ENGINE_BUILDERS["strata"](hw=_hw_for_engine("strata"), catalog=cat, prefix=tmp_path, quant="3.16bpw")
+
+
+def test_new_fitq2_sub2_and_upstream_engine_paths(tmp_path: Path) -> None:
+    cat = load_catalog()
+
+    # 1. faf pure-FITQ 2.0 3.15bpw pack
+    faf_f2 = ENGINE_BUILDERS["faf"](
+        hw=_hw_for_engine("faf"), catalog=cat, prefix=tmp_path / "faf-f2", quant="fitq2-3.15bpw", ablate=True, vision=True
+    )
+    assert faf_f2.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FAF"
+    assert "abliter8-ai/fastasfuck" in faf_f2.engine_install_cmds[0].cmd[-1]
+    assert "nemochonk-95b-fitq2-3.15bpw.faf" in " ".join(faf_f2.serve.args)
+    assert "uncensor = on\n" in next(iter(faf_f2.serve.config_files.values()))
+
+    # 2. Crucible v0.59.0 full-k54 and FITQ 2.0 3.15/1.9 bpw
+    cruc_k54 = ENGINE_BUILDERS["crucible"](
+        hw=_hw_for_engine("crucible"), catalog=cat, prefix=tmp_path / "k54", quant="full-k54", ablate=False, vision=True
+    )
+    assert "v0.59.0" in cruc_k54.engine_install_cmds[0].cmd[-1]
+    assert "CRUCIBLE_NEMO_TRUNK" in cruc_k54.serve.env
+    assert any(d.repo_id == "jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54" for d in cruc_k54.downloads)
+
+    cruc_f2 = ENGINE_BUILDERS["crucible"](
+        hw=_hw_for_engine("crucible"), catalog=cat, prefix=tmp_path / "cf2", quant="fitq2-3.15bpw", ablate=True, vision=True
+    )
+    assert cruc_f2.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE"
+    assert "crucible-gfx1151.tar.gz" in cruc_f2.post_download_cmds[0].cmd[-1]
+    assert "--no-vision" in cruc_f2.serve.args
+    assert "--ablate-mode" in cruc_f2.serve.args
+    cruc_f2_no = ENGINE_BUILDERS["crucible"](
+        hw=_hw_for_engine("crucible"), catalog=cat, prefix=tmp_path / "cf2n", quant="fitq2-1.9bpw", ablate=False, vision=False
+    )
+    assert "--ablate" not in cruc_f2_no.serve.args
+    assert "abliteration_edit.safetensors" not in cruc_f2_no.downloads[0].allow_patterns
+
+    # 3. Basalt FITQ 2.0 (dual 16 GB Blackwell split)
+    hw_dual_16 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[
+            NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0"),
+            NvidiaGpu(name="NVIDIA GeForce RTX 5060 Ti", vram_mib=16311, compute_cap="12.0"),
+        ],
+    )
+    bas_f2 = ENGINE_BUILDERS["basalt"](
+        hw=hw_dual_16, catalog=cat, prefix=tmp_path / "bf2", quant="fitq2-3.15bpw", ablate=True, vision=True
+    )
+    assert bas_f2.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT"
+    assert "--gpu-mode" in bas_f2.serve.args and "split" in bas_f2.serve.args
+    assert "7096f58500d13490493fe8cd40d04f87bbdd0dbd" in bas_f2.engine_install_cmds[0].cmd[-1]
+
+    # 4. Hyperflare sub-2 EXL3 (1.94 / 1.87), FITQ2-FLARE, and pre-baked BreadChonk -loaf
+    for sub2 in ("1.94bpw", "1.87bpw"):
+        hf_s2 = ENGINE_BUILDERS["hyperflare"](
+            hw=_hw_for_engine("hyperflare"), catalog=cat, prefix=tmp_path / f"hf-{sub2}", quant=sub2, ablate=True, vision=True
+        )
+        assert hf_s2.downloads[0].repo_id.endswith(sub2)
+        assert "--steering-sidecar" in hf_s2.post_download_cmds[0].cmd
+
+    hf_loaf = ENGINE_BUILDERS["hyperflare"](
+        hw=_hw_for_engine("hyperflare"), catalog=cat, prefix=tmp_path / "hf-loaf", quant="fitq2-3.15bpw-loaf", ablate=False, vision=True
+    )
+    assert hf_loaf.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-loaf"
+    assert hf_loaf.downloads[1].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FLARE"
+    assert "FITQ2_CUDA_DIR" in hf_loaf.serve.env
+    assert any("flashinfer_fitq2.patch" in c.cmd[-1] for c in hf_loaf.post_download_cmds)
+    assert "--language-model-only" in hf_loaf.post_download_cmds[-1].cmd
+
+    # 5. Strata FITQ 2.0 Radeon HIP + upstream v0.2.44 GGUF (Intel Arc SYCL & Apple Metal)
+    hw_radeon = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        amd_gpus=[AmdGpu(name="AMD Radeon RX 7900 XTX", arch="gfx1100", vram_mib=24576, is_apu=False)],
+    )
+    st_f2 = ENGINE_BUILDERS["strata"](
+        hw=hw_radeon, catalog=cat, prefix=tmp_path / "st-f2", quant=None, ablate=False, breadchonk=True, vision=True
+    )
+    assert st_f2.quant == "fitq2-1.9bpw"
+    assert "--breadchonk" in st_f2.serve.args
+    assert "strata-nemochonk-rdna-gfx1030-gfx1100-gfx1151-gfx1200" in st_f2.serve.binary
+    with pytest.raises(ValueError, match="aligned"):
+        ENGINE_BUILDERS["strata"](hw=hw_radeon, catalog=cat, prefix=tmp_path / "st-f2a", quant="fitq2-1.9bpw", ablate=True)
+
+    hw_arc = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        intel_gpus=[IntelGpu(name="Intel Arc B580", vram_mib=12288)],
+    )
+    st_arc = ENGINE_BUILDERS["strata"](hw=hw_arc, catalog=cat, prefix=tmp_path / "st-arc", quant=None, ablate=False, vision=True)
+    assert st_arc.quant == "gguf-mix-d200"
+    assert "linux-x86_64-sycl.tar.gz" in st_arc.engine_install_cmds[0].cmd[-1]
+    assert "--mmproj" in st_arc.serve.args
+
+    hw_mac = HardwareProfile(
+        os_name="Darwin",
+        arch="aarch64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        apple_silicon=AppleSiliconInfo(chip="Apple M2 Max", unified_ram_gib=64.0),
+    )
+    st_mac = ENGINE_BUILDERS["strata"](hw=hw_mac, catalog=cat, prefix=tmp_path / "st-mac", quant=None, ablate=False, vision=True)
+    assert st_mac.quant == "gguf-mix-d200"
+    assert "macos-arm64-metal.tar.gz" in st_mac.engine_install_cmds[0].cmd[-1]
+    assert "--mmproj" not in st_mac.serve.args
+    assert st_mac.serve.vision_enabled is False
+
+    # 6. TensorFold sub-2 bpw aligned works, ablate fails closed cleanly
+    tf_s2 = ENGINE_BUILDERS["tensorfold"](
+        hw=_hw_for_engine("tensorfold"), catalog=cat, prefix=tmp_path / "tf-194", quant="1.94bpw", ablate=False
+    )
+    assert tf_s2.downloads[0].repo_id == "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-1.94bpw"
+    with pytest.raises(ValueError, match="No paired PEFT abliteration LoRA"):
+        ENGINE_BUILDERS["tensorfold"](
+            hw=_hw_for_engine("tensorfold"), catalog=cat, prefix=tmp_path / "tf-194a", quant="1.94bpw", ablate=True
+        )
 
 
 @pytest.mark.parametrize("vision", [False, True])

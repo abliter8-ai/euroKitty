@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from eurokitty.breadchonk import breadchonk_download_spec
 from eurokitty.detect import HardwareProfile
 from eurokitty.engines.base import BuildCommand, InstallPlan, ServeSpec
 from eurokitty.weights import WeightDownload
@@ -19,6 +20,7 @@ def build_gufo_plan(
     vision: bool = True,
     drafter: str | None = None,
     ablate: bool = False,
+    breadchonk: bool = False,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
@@ -36,9 +38,12 @@ def build_gufo_plan(
         raise ValueError(
             f"Unsupported gufo drafter {chosen_drafter!r}; expected one of {eng['supported_drafters']}"
         )
+    if ablate and breadchonk:
+        raise ValueError("Gufo accepts a single --lora adapter; choose either --ablate or --breadchonk, not both.")
 
     model_id = f"nemochonk-exl3-{chosen_quant}"
     lora_dir = prefix / "models" / f"nemochonk-lora-{chosen_quant}"
+    bread_dir = prefix / "models" / "breadchonk-lora"
 
     downloads: list[WeightDownload] = []
     if ablate:
@@ -54,6 +59,8 @@ def build_gufo_plan(
                 description=f"Paired 2.3 MB rank-3 PEFT abliteration LoRA ({chosen_quant})",
             )
         )
+    elif breadchonk:
+        downloads.append(breadchonk_download_spec(catalog, bread_dir))
 
     install_ext_script = (
         "set -e; "
@@ -94,6 +101,8 @@ def build_gufo_plan(
 
     if ablate:
         serve_args.extend(["--lora", str(lora_dir)])
+    elif breadchonk:
+        serve_args.extend(["--lora", str(bread_dir)])
 
     serve_args.extend(["--host", host, "--port", str(port)])
 
@@ -129,7 +138,7 @@ def build_gufo_plan(
         ),
         license_notes=(
             f"abliter8-ai/euroKitty-Gufo-extension ({eng['release_tag']}) is licensed under {eng['license']} for upstream gufo-org/gufo.",
-            "Locked EXL3 checkpoints and paired 2.3 MB rank-3 PEFT LoRAs inherit Mistral 5 Ecosystem Open-Weight License.",
+            "Locked EXL3 checkpoints, BreadChonk rsLoRA, and paired 2.3 MB rank-3 PEFT LoRAs inherit Mistral 5 Ecosystem Open-Weight License.",
         ),
         warnings=tuple(warnings),
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from eurokitty.breadchonk import breadchonk_download_spec
 from eurokitty.detect import HardwareProfile
 from eurokitty.engines.base import BuildCommand, InstallPlan, ServeSpec
 from eurokitty.weights import WeightDownload
@@ -19,6 +20,7 @@ def build_tensorfold_plan(
     vision: bool = True,
     drafter: str | None = None,
     ablate: bool = False,
+    breadchonk: bool = False,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
@@ -30,16 +32,32 @@ def build_tensorfold_plan(
     chosen_drafter = drafter or "s125"
     if chosen_drafter not in ("s125", "dflash2-exl3-8bpw"):
         raise ValueError(f"Unsupported tensorfold drafter {chosen_drafter!r}; use 's125' or 'dflash2-exl3-8bpw'")
+    if ablate and breadchonk:
+        raise ValueError(
+            "TensorFold merges a single PEFT LoRA index view; choose either --ablate or --breadchonk, not both."
+        )
 
     exl3_repo = catalog["huggingface_repos"][f"exl3_{chosen_quant}"]
-    lora_repo = catalog["huggingface_repos"][f"peft_lora_{chosen_quant}"]
+    lora_key = f"peft_lora_{chosen_quant}"
+    lora_repo = catalog["huggingface_repos"].get(lora_key)
+    if ablate and lora_repo is None:
+        raise ValueError(
+            f"No paired PEFT abliteration LoRA is published for {chosen_quant}. "
+            f"Use `--engine hyperflare --quant {chosen_quant} --ablate` (steering-v2), "
+            "or select 2.18bpw / 3.02bpw / 3.16bpw on TensorFold."
+        )
     dflash_repo = catalog["huggingface_repos"]["dflash2"]
 
     model_dir = prefix / "models" / f"exl3-{chosen_quant}"
-    lora_dir = prefix / "models" / f"peft-lora-{chosen_quant}"
-    view_dir = prefix / "models" / f"tensorfold-{chosen_quant}-ablit-view"
+    lora_dir = prefix / "models" / (
+        "breadchonk-lora" if breadchonk else f"peft-lora-{chosen_quant}"
+    )
+    view_dir = prefix / "models" / (
+        f"tensorfold-{chosen_quant}-breadchonk-view" if breadchonk else f"tensorfold-{chosen_quant}-ablit-view"
+    )
     dflash_dir = prefix / "models" / "dflash2-exl3-8bpw"
     tf_dir = prefix / "engines" / "tensorfold"
+    use_lora = bool(ablate or breadchonk)
 
     downloads = [
         WeightDownload(
@@ -50,7 +68,7 @@ def build_tensorfold_plan(
             description=f"GSQ-RCO EXL3 {chosen_quant} checkpoint + calibrated s125 MTP overlay",
         )
     ]
-    if ablate:
+    if ablate and lora_repo is not None:
         downloads.append(
             WeightDownload(
                 repo_id=lora_repo["repo_id"],
@@ -60,6 +78,9 @@ def build_tensorfold_plan(
                 description=f"Rank-3 PEFT Abliteration LoRA minted for {chosen_quant}",
             )
         )
+    elif breadchonk:
+        downloads.append(breadchonk_download_spec(catalog, lora_dir))
+
     if chosen_drafter == "dflash2-exl3-8bpw":
         downloads.append(
             WeightDownload(
@@ -83,7 +104,7 @@ def build_tensorfold_plan(
     )
     apply_lora_cmd = (
         f"git -C {tf_dir} apply \"$PKG_DIR/patches/tensorfold/tensorfold-nemochonk-lora.patch\"; "
-        if ablate
+        if use_lora
         else ""
     )
     build_script = (
@@ -104,7 +125,7 @@ def build_tensorfold_plan(
             description=(
                 f"Build TensorFold CUDA ({commit[:9]}, sm_{sm})"
                 + (" + Pixtral vision patch" if vision else "")
-                + (" + PEFT LoRA patch" if ablate else "")
+                + (" + PEFT LoRA patch" if use_lora else "")
             ),
         ),
     )
@@ -112,8 +133,9 @@ def build_tensorfold_plan(
     post_cmds: tuple[BuildCommand, ...] = ()
     checksum_dirs = [str(model_dir)]
     serve_model_path = model_dir
-    if ablate:
-        checksum_dirs.append(str(lora_dir))
+    if use_lora:
+        if ablate:
+            checksum_dirs.append(str(lora_dir))
         serve_model_path = view_dir
         post_cmds = (
             BuildCommand(
@@ -126,7 +148,11 @@ def build_tensorfold_plan(
                         f"build_tensorfold_ablit_view(Path('{model_dir}'), Path('{lora_dir}'), Path('{view_dir}'))"
                     ),
                 ),
-                description="Stage zero-copy TensorFold model + PEFT LoRA index view",
+                description=(
+                    "Stage zero-copy TensorFold model + BreadChonk rsLoRA index view"
+                    if breadchonk
+                    else "Stage zero-copy TensorFold model + PEFT LoRA index view"
+                ),
             ),
         )
     if chosen_drafter == "dflash2-exl3-8bpw":
@@ -157,7 +183,7 @@ def build_tensorfold_plan(
             env["TF_NEMOCHONK_VRAM_RESERVE_MIB"] = "3584"
 
     warnings: list[str] = []
-    if ablate and chosen_drafter != "s125":
+    if use_lora and chosen_drafter != "s125":
         warnings.append("TensorFold PEFT LoRA patch validates embedded s125 MTP alongside adapter tensors.")
 
     return InstallPlan(
@@ -179,7 +205,7 @@ def build_tensorfold_plan(
         ),
         license_notes=(
             f"ashhart/TensorFold is licensed under {eng['license']}.",
-            f"EXL3 {chosen_quant} checkpoint and paired PEFT LoRA inherit Mistral 5 Ecosystem Open-Weight License.",
+            f"EXL3 {chosen_quant} checkpoint and PEFT LoRA inherit Mistral 5 Ecosystem Open-Weight License.",
         ),
         warnings=tuple(warnings),
         checksum_dirs=tuple(checksum_dirs),

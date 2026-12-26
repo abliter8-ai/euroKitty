@@ -27,6 +27,7 @@ def build_radiance_plan(
     vision: bool = True,
     drafter: str | None = None,
     ablate: bool = False,
+    breadchonk: bool = False,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> InstallPlan:
@@ -36,6 +37,11 @@ def build_radiance_plan(
     if chosen_quant not in eng["supported_quants"]:
         raise ValueError(
             f"Unsupported radiance quant {chosen_quant!r}; expected one of {eng['supported_quants']}"
+        )
+    if breadchonk:
+        raise ValueError(
+            "Radiance 2.12.0 blocks runtime --lora on fwht128 native MXFP4 mistrallarge5 containers. "
+            "For BreadChonk v3.0 on AMD, use `--engine gufo --breadchonk` or `--engine strata --quant fitq2-3.15bpw --breadchonk`."
         )
 
     chosen_drafter = drafter or eng["default_drafter"]
