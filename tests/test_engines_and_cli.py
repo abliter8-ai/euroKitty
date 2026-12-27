@@ -429,7 +429,12 @@ def test_new_fitq2_sub2_and_upstream_engine_paths(tmp_path: Path) -> None:
     )
     assert bas_f2.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT"
     assert "--gpu-mode" in bas_f2.serve.args and "split" in bas_f2.serve.args
-    assert "7096f58500d13490493fe8cd40d04f87bbdd0dbd" in bas_f2.engine_install_cmds[0].cmd[-1]
+    bas_cmd = bas_f2.engine_install_cmds[0].cmd[-1]
+    assert "v0.10.0-abliter8.1/basalt-v0.10.0-abliter8.1-linux-x64.tar.gz" in bas_cmd
+    assert "27acbaf84f59d1e9cca7dab9eb2fe8ee1aa3d423d99096c538103ba69eca7458" in bas_cmd
+    assert "--strip-components=1" in bas_cmd
+    assert "uv sync" in bas_cmd
+    assert "4a7322c5d36df7697e993e7375c27729b6e497ec" in bas_cmd
 
     # 4. Hyperflare sub-2 EXL3 (1.94 / 1.87), FITQ2-FLARE, and pre-baked BreadChonk -loaf
     for sub2 in ("1.94bpw", "1.87bpw"):
@@ -869,4 +874,49 @@ def test_faf_config_only_vision_and_ablate(tmp_path: Path) -> None:
     assert "uncensor = on" not in conf_off
     assert "--vision" not in plan_off.serve.args
     assert "--uncensor" not in plan_off.serve.args
+
+
+def test_basalt_prebuilt_release_arch_tar_uv_sync_and_unified_fitq2(tmp_path: Path) -> None:
+    cat = load_catalog()
+    eng = cat["engines"]["basalt"]
+    rel = eng["pinned_release"]
+    commit = eng["pinned_commit"]
+
+    # Bug 1: arch mapping x86_64/amd64 -> linux-x64, aarch64/arm64 -> linux-arm64
+    for raw_arch, plat_key in [
+        ("x86_64", "linux-x64"),
+        ("amd64", "linux-x64"),
+        ("aarch64", "linux-arm64"),
+        ("arm64", "linux-arm64"),
+    ]:
+        hw = HardwareProfile(
+            os_name="Linux",
+            arch=raw_arch,
+            ram_gib=64.0,
+            free_disk_gib=400.0,
+            nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+        )
+        exl3_plan = ENGINE_BUILDERS["basalt"](hw=hw, catalog=cat, prefix=tmp_path / raw_arch, quant="2.18bpw")
+        fitq2_plan = ENGINE_BUILDERS["basalt"](hw=hw, catalog=cat, prefix=tmp_path / raw_arch, quant="fitq2-3.15bpw")
+        fitq2_19_plan = ENGINE_BUILDERS["basalt"](hw=hw, catalog=cat, prefix=tmp_path / raw_arch, quant="fitq2-1.9bpw")
+
+        # Bug 4: identical prebuilt-first install path for BOTH EXL3 and FITQ 2.0
+        assert exl3_plan.engine_install_cmds == fitq2_plan.engine_install_cmds
+        assert exl3_plan.engine_install_cmds == fitq2_19_plan.engine_install_cmds
+
+        cmd = exl3_plan.engine_install_cmds[0].cmd[-1]
+        asset = eng["release_assets"][plat_key]
+        assert f"/releases/download/{rel}/{asset['filename']}" in cmd
+        assert "releases/latest" not in cmd
+        assert "linux-x86_64" not in cmd and "linux-aarch64" not in cmd
+        # Bug 2: SHA-256 verification + --strip-components=1 + bin/basalt check
+        assert f"{asset['sha256']}  " in cmd
+        assert "sha256sum -c -" in cmd
+        assert "--strip-components=1" in cmd
+        assert f"test -x {tmp_path / raw_arch / 'engines' / 'basalt' / 'bin' / 'basalt'}" in cmd
+        # Bug 3: uv sync inside eng_dir after unpacking
+        assert f"(cd {tmp_path / raw_arch / 'engines' / 'basalt'} && uv sync)" in cmd
+        # Source fallback stays pinned to release commit
+        assert f"checkout --detach {commit}" in cmd
+
 

@@ -10,6 +10,97 @@ from eurokitty.detect import HardwareProfile
 from eurokitty.engines.base import BuildCommand, InstallPlan, ServeSpec
 from eurokitty.weights import WeightDownload
 
+_ARCH_MAP = {
+    "x86_64": "x64",
+    "amd64": "x64",
+    "x64": "x64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+}
+
+
+def _basalt_platform_key(hw: HardwareProfile) -> str | None:
+    arch = _ARCH_MAP.get(hw.arch.lower())
+    if not arch:
+        return None
+    os_name = hw.os_name.lower()
+    if os_name.startswith("win"):
+        return f"windows-{arch}"
+    if os_name == "linux":
+        return f"linux-{arch}"
+    return None
+
+
+def _build_basalt_install_script(eng: dict[str, Any], hw: HardwareProfile, eng_dir: Path) -> str:
+    commit = eng["pinned_commit"]
+    release_tag = eng["pinned_release"]
+    repo_url = eng["repo_url"]
+    repo_base = repo_url.removesuffix(".git")
+    q_eng = shlex.quote(str(eng_dir))
+    q_bin_dir = shlex.quote(str(eng_dir / "bin"))
+    q_bin = shlex.quote(str(eng_dir / "bin" / "basalt"))
+    q_src = shlex.quote(str(eng_dir / "src"))
+    q_build = shlex.quote(str(eng_dir / "src" / "build"))
+    q_repo = shlex.quote(repo_url)
+
+    platform_key = _basalt_platform_key(hw)
+    asset = eng.get("release_assets", {}).get(platform_key) if platform_key else None
+
+    prebuilt_block = ""
+    if asset:
+        asset_name = asset["filename"]
+        asset_sha256 = asset["sha256"]
+        asset_url = f"{repo_base}/releases/download/{release_tag}/{asset_name}"
+        q_archive = shlex.quote(str(eng_dir / asset_name))
+        q_url = shlex.quote(asset_url)
+        if asset_name.endswith(".tar.gz"):
+            prebuilt_block = (
+                f"if curl -fsSL {q_url} -o {q_archive}; then "
+                f"echo '{asset_sha256}  '{q_archive} | sha256sum -c -; "
+                f"tar -xzf {q_archive} -C {q_eng} --strip-components=1; "
+                f"rm -f {q_archive}; "
+                f"test -x {q_bin}; "
+                f"(cd {q_eng} && uv sync); "
+                f"exit 0; "
+                f"fi; "
+            )
+        elif asset_name.endswith(".zip"):
+            unpack_py = shlex.quote(
+                "import pathlib, shutil, sys, zipfile; "
+                "arc, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); "
+                "zf = zipfile.ZipFile(arc); "
+                "roots = {pathlib.PurePosixPath(m).parts[0] for m in zf.namelist() if m and not m.startswith('/')}; "
+                "strip = len(roots) == 1; "
+                "[("
+                "dst.joinpath(*pathlib.PurePosixPath(i.filename).parts[1:] if strip else pathlib.PurePosixPath(i.filename).parts).mkdir(parents=True, exist_ok=True) "
+                "if i.is_dir() else ("
+                "p := dst.joinpath(*pathlib.PurePosixPath(i.filename).parts[1:] if strip else pathlib.PurePosixPath(i.filename).parts), "
+                "p.parent.mkdir(parents=True, exist_ok=True), "
+                "p.write_bytes(zf.read(i))"
+                ")) for i in zf.infolist() if (not strip or len(pathlib.PurePosixPath(i.filename).parts) > 1)]"
+            )
+            prebuilt_block = (
+                f"if curl -fsSL {q_url} -o {q_archive}; then "
+                f"echo '{asset_sha256}  '{q_archive} | sha256sum -c -; "
+                f"python3 -c {unpack_py} {q_archive} {q_eng}; "
+                f"rm -f {q_archive}; "
+                f"test -f {q_bin} || test -f {shlex.quote(str(eng_dir / 'bin' / 'basalt.exe'))}; "
+                f"(cd {q_eng} && uv sync); "
+                f"exit 0; "
+                f"fi; "
+            )
+
+    source_fallback = (
+        f"if [ ! -d {shlex.quote(str(eng_dir / 'src' / '.git'))} ]; then "
+        f"git clone {q_repo} {q_src}; fi; "
+        f"git -C {q_src} fetch origin && git -C {q_src} checkout --detach {commit}; "
+        f"cmake -S {q_src} -B {q_build} -DCMAKE_BUILD_TYPE=Release; "
+        f"cmake --build {q_build} -j --target basalt; "
+        f"cp -f {shlex.quote(str(eng_dir / 'src' / 'build' / 'basalt'))} {q_bin} "
+        f"|| cp -f {shlex.quote(str(eng_dir / 'src' / 'bin' / 'basalt'))} {q_bin}"
+    )
+    return f"set -eu; mkdir -p {q_bin_dir}; {prebuilt_block}{source_fallback}"
+
 
 def build_basalt_plan(
     *,
@@ -41,6 +132,7 @@ def build_basalt_plan(
 
     is_fitq2 = chosen_quant.startswith("fitq2-")
     commit = eng["pinned_commit"]
+    release_tag = eng["pinned_release"]
     eng_dir = prefix / "engines" / "basalt"
     ablit_dir = prefix / "models" / "abliteration"
     sidecar_repo = catalog["huggingface_repos"]["sidecar_ablit"]
@@ -77,19 +169,6 @@ def build_basalt_plan(
                 + (" + per-request abliteration sidecar" if ablate else ""),
             )
         )
-        # FITQ 2.0 requires the native feat/fitq2-sm121-kernels source build pinned at commit
-        install_script = (
-            f"set -e; mkdir -p {shlex.quote(str(eng_dir / 'bin'))}; "
-            f"if [ ! -d {shlex.quote(str(eng_dir / 'src' / '.git'))} ]; then "
-            f"git clone {shlex.quote(eng['repo_url'])} {shlex.quote(str(eng_dir / 'src'))}; fi; "
-            f"git -C {shlex.quote(str(eng_dir / 'src'))} fetch origin && "
-            f"git -C {shlex.quote(str(eng_dir / 'src'))} checkout --detach {commit}; "
-            f"cmake -S {shlex.quote(str(eng_dir / 'src'))} -B {shlex.quote(str(eng_dir / 'src' / 'build'))} "
-            f"-DCMAKE_BUILD_TYPE=Release; "
-            f"cmake --build {shlex.quote(str(eng_dir / 'src' / 'build'))} -j --target basalt; "
-            f"cp -f {shlex.quote(str(eng_dir / 'src' / 'build' / 'basalt'))} {shlex.quote(str(eng_dir / 'bin' / 'basalt'))} "
-            f"|| cp -f {shlex.quote(str(eng_dir / 'src' / 'bin' / 'basalt'))} {shlex.quote(str(eng_dir / 'bin' / 'basalt'))}"
-        )
         served_model_id = f"Mistral5-Nemochonk-Nano-{chosen_quant.upper()}-BASALT"
     else:
         basalt_repo = catalog["huggingface_repos"]["basalt"]
@@ -119,33 +198,16 @@ def build_basalt_plan(
                     description="Rank-3 OpenUncensored per-request sidecar (1.03 MB)",
                 )
             )
-
-        arch = hw.arch
-        install_script = (
-            f"set -e; mkdir -p {eng_dir}/bin; "
-            f"ASSET_URL=$(curl -fsSL https://api.github.com/repos/abliter8-ai/basalt/releases/latest 2>/dev/null "
-            f"| python3 -c \"import json,sys; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if 'linux-{arch}' in a['name'] and a['name'].endswith('.tar.gz')), ''))\" 2>/dev/null || true); "
-            f"if [ -n \"$ASSET_URL\" ]; then "
-            f"  curl -fsSL \"$ASSET_URL\" -o {eng_dir}/basalt.tar.gz && tar -xzf {eng_dir}/basalt.tar.gz -C {eng_dir}; "
-            f"  exit 0; "
-            f"fi; "
-            f"if [ ! -d {eng_dir}/src/.git ]; then git clone {eng['repo_url']} {eng_dir}/src; fi; "
-            f"git -C {eng_dir}/src fetch origin && git -C {eng_dir}/src checkout --detach {commit}; "
-            f"cmake -S {eng_dir}/src -B {eng_dir}/src/build -DCMAKE_BUILD_TYPE=Release; "
-            f"cmake --build {eng_dir}/src/build -j --target basalt; "
-            f"cp -f {eng_dir}/src/build/basalt {eng_dir}/bin/basalt || cp -f {eng_dir}/src/bin/basalt {eng_dir}/bin/basalt"
-        )
         served_model_id = f"NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-{chosen_quant}"
+
+    # Unified prebuilt-first install (v0.10.0-abliter8.1 supports EXL3 v8 + FITQ 2.0 + Pixtral + --ablate)
+    install_script = _build_basalt_install_script(eng, hw, eng_dir)
 
     engine_cmds = (
         BuildCommand(
             cwd=str(prefix),
             cmd=("bash", "-c", install_script),
-            description=(
-                f"Build Basalt FITQ 2.0 binary at pinned commit {commit[:9]}"
-                if is_fitq2
-                else f"Install Basalt binary (GitHub Release or pinned commit {commit[:9]})"
-            ),
+            description=f"Install Basalt {release_tag} binary (SHA-256 verified release or pinned commit {commit[:9]})",
         ),
     )
 
