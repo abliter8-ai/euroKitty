@@ -7,7 +7,13 @@ import shlex
 from typing import Any
 
 from eurokitty.detect import HardwareProfile
-from eurokitty.engines.base import BuildCommand, InstallPlan, ServeSpec
+from eurokitty.engines.base import (
+    BuildCommand,
+    InstallPlan,
+    ResolvedReleaseAsset,
+    ServeSpec,
+    resolve_github_latest_release,
+)
 from eurokitty.weights import WeightDownload
 
 _ARCH_MAP = {
@@ -31,7 +37,9 @@ def _basalt_platform_key(hw: HardwareProfile) -> str | None:
     return None
 
 
-def _build_basalt_install_script(eng: dict[str, Any], hw: HardwareProfile, eng_dir: Path) -> str:
+def _build_basalt_install_script(
+    eng: dict[str, Any], hw: HardwareProfile, eng_dir: Path
+) -> tuple[str, str, str]:
     commit = eng["pinned_commit"]
     release_tag = eng["pinned_release"]
     repo_url = eng["repo_url"]
@@ -45,12 +53,31 @@ def _build_basalt_install_script(eng: dict[str, Any], hw: HardwareProfile, eng_d
 
     platform_key = _basalt_platform_key(hw)
     asset = eng.get("release_assets", {}).get(platform_key) if platform_key else None
+    resolved: ResolvedReleaseAsset | None = None
+    if asset and platform_key:
+        if eng.get("release_strategy") == "latest":
+            resolved = resolve_github_latest_release(
+                repo_url=repo_url,
+                platform_key=platform_key,
+                fallback_tag=release_tag,
+                fallback_filename=asset["filename"],
+                fallback_sha256=asset["sha256"],
+                asset_prefix="basalt-",
+            )
+        else:
+            resolved = ResolvedReleaseAsset(
+                tag=release_tag,
+                filename=asset["filename"],
+                url=f"{repo_base}/releases/download/{release_tag}/{asset['filename']}",
+                sha256=asset["sha256"],
+                source="catalog-fallback",
+            )
 
     prebuilt_block = ""
-    if asset:
-        asset_name = asset["filename"]
-        asset_sha256 = asset["sha256"]
-        asset_url = f"{repo_base}/releases/download/{release_tag}/{asset_name}"
+    if resolved:
+        asset_name = resolved.filename
+        asset_sha256 = resolved.sha256
+        asset_url = resolved.url
         q_archive = shlex.quote(str(eng_dir / asset_name))
         q_url = shlex.quote(asset_url)
         if asset_name.endswith(".tar.gz"):
@@ -90,16 +117,19 @@ def _build_basalt_install_script(eng: dict[str, Any], hw: HardwareProfile, eng_d
                 f"fi; "
             )
 
+    checkout_ref = shlex.quote(resolved.tag) if (resolved and resolved.source == "github-latest") else commit
     source_fallback = (
         f"if [ ! -d {shlex.quote(str(eng_dir / 'src' / '.git'))} ]; then "
         f"git clone {q_repo} {q_src}; fi; "
-        f"git -C {q_src} fetch origin && git -C {q_src} checkout --detach {commit}; "
+        f"git -C {q_src} fetch --tags origin && git -C {q_src} checkout --detach {checkout_ref}; "
         f"cmake -S {q_src} -B {q_build} -DCMAKE_BUILD_TYPE=Release; "
         f"cmake --build {q_build} -j --target basalt; "
         f"cp -f {shlex.quote(str(eng_dir / 'src' / 'build' / 'basalt'))} {q_bin} "
         f"|| cp -f {shlex.quote(str(eng_dir / 'src' / 'bin' / 'basalt'))} {q_bin}"
     )
-    return f"set -eu; mkdir -p {q_bin_dir}; {prebuilt_block}{source_fallback}"
+    resolved_tag = resolved.tag if resolved else release_tag
+    resolved_source = resolved.source if resolved else "catalog-fallback"
+    return f"set -eu; mkdir -p {q_bin_dir}; {prebuilt_block}{source_fallback}", resolved_tag, resolved_source
 
 
 def build_basalt_plan(
@@ -200,14 +230,14 @@ def build_basalt_plan(
             )
         served_model_id = f"NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-{chosen_quant}"
 
-    # Unified prebuilt-first install (v0.10.0-abliter8.1 supports EXL3 v8 + FITQ 2.0 + Pixtral + --ablate)
-    install_script = _build_basalt_install_script(eng, hw, eng_dir)
+    # Unified prebuilt-first install (resolves latest abliter8-ai/basalt release + SHA256SUMS, falling back to pinned)
+    install_script, resolved_tag, resolved_source = _build_basalt_install_script(eng, hw, eng_dir)
 
     engine_cmds = (
         BuildCommand(
             cwd=str(prefix),
             cmd=("bash", "-c", install_script),
-            description=f"Install Basalt {release_tag} binary (SHA-256 verified release or pinned commit {commit[:9]})",
+            description=f"Install Basalt {resolved_tag} binary ({resolved_source}, SHA-256 verified, fallback {commit[:9]})",
         ),
     )
 

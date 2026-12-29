@@ -6,11 +6,133 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 from typing import Any
+import urllib.error
+import urllib.request
 
 from eurokitty.weights import WeightDownload, execute_downloads
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+@dataclass(frozen=True)
+class ResolvedReleaseAsset:
+    tag: str
+    filename: str
+    url: str
+    sha256: str
+    source: str  # "github-latest" | "catalog-fallback"
+
+
+def _github_get_bytes(url: str, *, accept: str, timeout: float) -> bytes:
+    headers = {"Accept": accept, "User-Agent": "euroKitty"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _parse_sha256sums(text: str, filename: str) -> str | None:
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0], parts[1].lstrip("*")
+        if (name == filename or Path(name).name == filename) and _SHA256_RE.fullmatch(digest):
+            return digest.lower()
+    return None
+
+
+def resolve_github_latest_release(
+    *,
+    repo_url: str,
+    platform_key: str,
+    fallback_tag: str,
+    fallback_filename: str,
+    fallback_sha256: str,
+    asset_prefix: str = "",
+    timeout: float = 5.0,
+) -> ResolvedReleaseAsset:
+    """Resolve the latest GitHub release archive and SHA-256 for a forked engine, falling back to the catalog pin."""
+    repo_base = repo_url.removesuffix(".git").rstrip("/")
+    fallback = ResolvedReleaseAsset(
+        tag=fallback_tag,
+        filename=fallback_filename,
+        url=f"{repo_base}/releases/download/{fallback_tag}/{fallback_filename}",
+        sha256=fallback_sha256,
+        source="catalog-fallback",
+    )
+    if os.environ.get("EUROKITTY_OFFLINE") == "1" or os.environ.get("EUROKITTY_PINNED_RELEASES") == "1":
+        return fallback
+    match = _GITHUB_REPO_RE.match(repo_url.strip())
+    if not match:
+        return fallback
+    slug = match.group(1)
+    try:
+        raw = _github_get_bytes(
+            f"https://api.github.com/repos/{slug}/releases/latest",
+            accept="application/vnd.github+json",
+            timeout=timeout,
+        )
+        payload = json.loads(raw.decode("utf-8"))
+        tag = payload.get("tag_name")
+        if not isinstance(tag, str) or not tag:
+            return fallback
+        assets = payload.get("assets") or []
+        suffixes = (f"-{platform_key}.tar.gz", f"-{platform_key}.zip")
+        target = next(
+            (
+                a
+                for a in assets
+                if isinstance(a, dict)
+                and isinstance(a.get("name"), str)
+                and a["name"].startswith(asset_prefix)
+                and a["name"].endswith(suffixes)
+                and isinstance(a.get("browser_download_url"), str)
+            ),
+            None,
+        )
+        if not target:
+            return fallback
+        sums_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS"), None)
+        manifest_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "release.json"), None)
+        sha256: str | None = None
+        if sums_asset and isinstance(sums_asset.get("browser_download_url"), str):
+            sums_text = _github_get_bytes(
+                sums_asset["browser_download_url"],
+                accept="application/octet-stream",
+                timeout=timeout,
+            ).decode("utf-8", errors="replace")
+            sha256 = _parse_sha256sums(sums_text, target["name"])
+        if sha256 is None and manifest_asset and isinstance(manifest_asset.get("browser_download_url"), str):
+            manifest = json.loads(
+                _github_get_bytes(
+                    manifest_asset["browser_download_url"],
+                    accept="application/octet-stream",
+                    timeout=timeout,
+                ).decode("utf-8")
+            )
+            for item in manifest.get("assets", []):
+                if item.get("name") == target["name"] and _SHA256_RE.fullmatch(str(item.get("sha256", ""))):
+                    sha256 = str(item["sha256"]).lower()
+                    break
+        if sha256 is None:
+            return fallback
+        return ResolvedReleaseAsset(
+            tag=tag,
+            filename=target["name"],
+            url=target["browser_download_url"],
+            sha256=sha256,
+            source="github-latest",
+        )
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, urllib.error.URLError):
+        return fallback
 
 
 @dataclass(frozen=True)

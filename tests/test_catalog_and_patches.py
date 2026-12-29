@@ -39,8 +39,9 @@ def test_catalog_phases_match_plan() -> None:
     assert gufo["registry_digest"].startswith("sha256:")
 
     basalt = cat["engines"]["basalt"]
-    assert basalt["pinned_release"] == "v0.10.0-abliter8.1"
-    assert basalt["pinned_commit"] == "4a7322c5d36df7697e993e7375c27729b6e497ec"
+    assert basalt["release_strategy"] == "latest"
+    assert basalt["pinned_release"] == "v0.10.0-abliter8.3"
+    assert basalt["pinned_commit"] == "689685de6975d84f4e5b91346d4af0c3dcb39f1f"
     assert set(basalt["release_assets"]) == {"linux-x64", "linux-arm64", "windows-x64", "windows-arm64"}
     for plat, meta in basalt["release_assets"].items():
         assert basalt["pinned_release"] in meta["filename"]

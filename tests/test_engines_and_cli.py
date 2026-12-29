@@ -430,11 +430,11 @@ def test_new_fitq2_sub2_and_upstream_engine_paths(tmp_path: Path) -> None:
     assert bas_f2.downloads[0].repo_id == "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT"
     assert "--gpu-mode" in bas_f2.serve.args and "split" in bas_f2.serve.args
     bas_cmd = bas_f2.engine_install_cmds[0].cmd[-1]
-    assert "v0.10.0-abliter8.1/basalt-v0.10.0-abliter8.1-linux-x64.tar.gz" in bas_cmd
-    assert "27acbaf84f59d1e9cca7dab9eb2fe8ee1aa3d423d99096c538103ba69eca7458" in bas_cmd
+    assert "v0.10.0-abliter8.3/basalt-v0.10.0-abliter8.3-linux-x64.tar.gz" in bas_cmd
+    assert "7a0956f954d80c1578f1e5f3ed941c184be4b5aa215b76100bf1f1100d64528e" in bas_cmd
     assert "--strip-components=1" in bas_cmd
     assert "uv sync" in bas_cmd
-    assert "4a7322c5d36df7697e993e7375c27729b6e497ec" in bas_cmd
+    assert ("689685de6975d84f4e5b91346d4af0c3dcb39f1f" in bas_cmd or "v0.10.0-abliter8.3" in bas_cmd)
 
     # 4. Hyperflare sub-2 EXL3 (1.94 / 1.87), FITQ2-FLARE, and pre-baked BreadChonk -loaf
     for sub2 in ("1.94bpw", "1.87bpw"):
@@ -918,5 +918,69 @@ def test_basalt_prebuilt_release_arch_tar_uv_sync_and_unified_fitq2(tmp_path: Pa
         assert f"(cd {tmp_path / raw_arch / 'engines' / 'basalt'} && uv sync)" in cmd
         # Source fallback stays pinned to release commit
         assert f"checkout --detach {commit}" in cmd
+
+
+def test_basalt_resolves_latest_github_release_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Forked engines with release_strategy='latest' resolve the newest GitHub release + SHA256SUMS and fall back on error."""
+    import json
+    import urllib.error
+    import eurokitty.engines.base as eng_base
+
+    cat = load_catalog()
+    hw_win = HardwareProfile(
+        os_name="Windows",
+        arch="AMD64",
+        ram_gib=64.0,
+        free_disk_gib=400.0,
+        nvidia_gpus=[NvidiaGpu(name="NVIDIA GeForce RTX 5070 Ti", vram_mib=16303, compute_cap="12.0")],
+    )
+    fake_sha = "a" * 64
+    fake_release = {
+        "tag_name": "v0.10.0-abliter8.9",
+        "assets": [
+            {
+                "name": "basalt-v0.10.0-abliter8.9-windows-x64.zip",
+                "browser_download_url": "https://github.com/abliter8-ai/basalt/releases/download/v0.10.0-abliter8.9/basalt-v0.10.0-abliter8.9-windows-x64.zip",
+            },
+            {
+                "name": "SHA256SUMS",
+                "browser_download_url": "https://github.com/abliter8-ai/basalt/releases/download/v0.10.0-abliter8.9/SHA256SUMS",
+            },
+        ],
+    }
+
+    def fake_get(url: str, *, accept: str, timeout: float) -> bytes:
+        if url.endswith("/releases/latest"):
+            return json.dumps(fake_release).encode("utf-8")
+        if url.endswith("/SHA256SUMS"):
+            return f"{fake_sha}  basalt-v0.10.0-abliter8.9-windows-x64.zip\n".encode("utf-8")
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.delenv("EUROKITTY_PINNED_RELEASES", raising=False)
+    monkeypatch.delenv("EUROKITTY_OFFLINE", raising=False)
+    monkeypatch.setattr(eng_base, "_github_get_bytes", fake_get)
+
+    live_plan = ENGINE_BUILDERS["basalt"](hw=hw_win, catalog=cat, prefix=tmp_path / "live", quant="2.18bpw")
+    live_cmd = live_plan.engine_install_cmds[0].cmd[-1]
+    assert "v0.10.0-abliter8.9/basalt-v0.10.0-abliter8.9-windows-x64.zip" in live_cmd
+    assert f"{fake_sha}  " in live_cmd
+    assert "checkout --detach v0.10.0-abliter8.9" in live_cmd
+    assert "github-latest" in live_plan.engine_install_cmds[0].description
+
+    # Network failure cleanly falls back to the pinned v0.10.0-abliter8.3 asset and SHA-256
+    def fail_get(url: str, *, accept: str, timeout: float) -> bytes:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(eng_base, "_github_get_bytes", fail_get)
+    fb_plan = ENGINE_BUILDERS["basalt"](hw=hw_win, catalog=cat, prefix=tmp_path / "fb", quant="2.18bpw")
+    fb_cmd = fb_plan.engine_install_cmds[0].cmd[-1]
+    eng = cat["engines"]["basalt"]
+    assert f"{eng['pinned_release']}/{eng['release_assets']['windows-x64']['filename']}" in fb_cmd
+    assert f"{eng['release_assets']['windows-x64']['sha256']}  " in fb_cmd
+    assert f"checkout --detach {eng['pinned_commit']}" in fb_cmd
+    assert "catalog-fallback" in fb_plan.engine_install_cmds[0].description
+
 
 
